@@ -77,8 +77,8 @@ pub fn phone_body(kind: &str, text: &str, last: &str) -> String {
     let line: String = last.trim().lines().next().unwrap_or("").trim().chars().take(180).collect();
     if line.is_empty() { "Finished".into() } else { line }
 }
-/// Desk.lead: the desk used last.
-pub fn lead(desks: &[(u64, Look)]) -> Option<u64> { desks.iter().fold(None::<(u64, u64)>, |best, (c, l)| match best { Some((_, at)) if l.at <= at => best, _ => Some((*c, l.at)) }).map(|(c, _)| c) }
+/// Desk.lead: the desk used last; a phone hears through its push.
+pub fn lead(desks: &[(u64, Look)]) -> Option<u64> { desks.iter().filter(|(_, l)| l.is_desk()).fold(None::<(u64, u64)>, |best, (c, l)| match best { Some((_, at)) if l.at <= at => best, _ => Some((*c, l.at)) }).map(|(c, _)| c) }
 /// Alert.holds: kinds a watching desk holds.
 pub fn holds(kind: &str) -> bool { matches!(kind, "ask" | "done" | "fail" | "merged") }
 /// The record `kind\tkey\tsettled\tstamp\ttext`.

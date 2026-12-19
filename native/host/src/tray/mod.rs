@@ -239,10 +239,10 @@ async fn build_snapshot(hub: &Arc<Hub>) -> TraySnapshot {
 
 async fn handle_action(hub: &Arc<Hub>, action: MenuAction) {
     match action {
-        MenuAction::OpenApp => open_gpui(hub, "open", None),
+        MenuAction::OpenApp => open_app(hub, "open", None),
         MenuAction::OpenUrl(url) => open_in_browser(&url),
-        MenuAction::OpenSettings => open_gpui(hub, "settings", None),
-        MenuAction::OpenThread(id) => open_gpui(hub, "thread", Some(&id)),
+        MenuAction::OpenSettings => open_app(hub, "settings", None),
+        MenuAction::OpenThread(id) => open_app(hub, "thread", Some(&id)),
         MenuAction::HideTray => {
             let at = now_ms() / 1000;
             let _ = hub
@@ -273,43 +273,10 @@ async fn handle_action(hub: &Arc<Hub>, action: MenuAction) {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum OpenRoute {
-    WarmDesktop(Vec<u64>),
-    ColdLaunch,
-}
-
-/// Decide whether to warm-focus local desktop clients (`hub.desks.live`) or cold-launch GPUI.
-/// Connected phones or non-desktop WS clients are never treated as desktop windows.
-fn choose_open_route(hub: &Arc<Hub>) -> OpenRoute {
-    let desks: Vec<u64> = hub.desks.live(hub).into_iter().map(|(cid, _)| cid).collect();
-    if desks.is_empty() {
-        OpenRoute::ColdLaunch
-    } else {
-        OpenRoute::WarmDesktop(desks)
-    }
-}
-
-/// Focus an already-connected local GPUI desktop window (warm handoff via WS `tray.action`),
-/// cold-launch `backplane-gpui` beside the hub binary with `--open-thread` / `--open-settings`,
-/// or fall back to opening the local web UI URL in the default browser if no GPUI binary exists.
-fn open_gpui(hub: &Arc<Hub>, action: &str, thread: Option<&str>) {
-    let mut frame = json!({"t": "tray.action", "action": action});
-    if let Some(th) = thread {
-        frame["thread"] = json!(th);
-    }
-
-    match choose_open_route(hub) {
-        OpenRoute::WarmDesktop(cids) => {
-            for cid in cids {
-                hub.push(cid, frame.clone());
-            }
-            return;
-        }
-        OpenRoute::ColdLaunch => {}
-    }
-
-    if let Some(bin) = find_gpui_binary() {
+/// Starts the desktop app beside the hub with `--open-thread` / `--open-settings`. An app that already runs takes the request over
+/// and the new one exits, so no window has to be connected for this to find it. Without an app, the hub's own page opens in the browser.
+fn open_app(hub: &Arc<Hub>, action: &str, thread: Option<&str>) {
+    if let Some(bin) = find_app() {
         let mut cmd = crate::proc::std_cmd(crate::proc::Kind::Local, &bin);
         if !hub.cfg.listen.is_empty() {
             cmd.arg("--url").arg(format!("http://{}", hub.cfg.listen));
@@ -344,7 +311,7 @@ fn open_gpui(hub: &Arc<Hub>, action: &str, thread: Option<&str>) {
     }
 }
 
-fn find_gpui_binary() -> Option<PathBuf> {
+fn find_app() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("BACKPLANE_GPUI_BIN") {
         let pb = PathBuf::from(p.trim());
         if !pb.as_os_str().is_empty() && pb.exists() {
@@ -424,7 +391,6 @@ pub fn dump_icons_cli(dir: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{hub::Cfg, presenter::Canned};
 
     #[test]
     fn cli_wants_tray_respects_no_tray_and_headless_flags() {
@@ -434,45 +400,5 @@ mod tests {
         assert!(!cli_wants_tray(&s(&["--home", "/tmp/x", "--port", "3799", "--headless"])));
         assert!(!cli_wants_tray(&s(&["--render", "foo.step"])));
         assert!(!cli_wants_tray(&s(&["--dump-tray-icons", "/tmp/out"])));
-    }
-
-    #[tokio::test]
-    async fn phone_only_connected_cold_launches_and_desktop_receives_warm_frame() {
-        let home = crate::plat::tmp::dir("tray-route");
-        let hub = Hub::start(
-            Cfg {
-                home: home.to_path_buf(),
-                version: "0.1.0-dev".into(),
-                commit: "c".into(),
-                listen: "127.0.0.1:0".into(),
-                os: "linux".into(),
-                arch: "x64".into(),
-            },
-            Arc::new(Canned { reply: json!({}) }),
-        )
-        .await
-        .unwrap();
-
-        // Phone connected (attached WS client, no desk.look) -> must cold-launch, NEVER warm-push to phone!
-        let mut phone_outbox = hub.attach(42);
-        assert_eq!(choose_open_route(&hub), OpenRoute::ColdLaunch);
-        assert!(phone_outbox.try_recv().is_err());
-
-        // Desktop GPUI connected (registered in hub.desks) -> warm-pushes ONLY to the desktop client!
-        let mut desk_outbox = hub.attach(99);
-        hub.desks.say(99, "t1", false, now_ms() / 1000);
-        assert_eq!(choose_open_route(&hub), OpenRoute::WarmDesktop(vec![99]));
-        open_gpui(&hub, "thread", Some("t-needs-1"));
-
-        match desk_outbox.try_recv().expect("desktop should receive tray.action") {
-            crate::hub::Out::Value(v) => {
-                assert_eq!(v["t"], "tray.action");
-                assert_eq!(v["action"], "thread");
-                assert_eq!(v["thread"], "t-needs-1");
-            }
-            _ => panic!("expected Value frame"),
-        }
-        assert!(phone_outbox.try_recv().is_err(), "phone must NOT receive desktop tray.action");
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

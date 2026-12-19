@@ -35,7 +35,7 @@ EVERYTHING = [".github/workflows/ci.yml", ".github/workflows/ci-hub.yml", ".gith
 STACKS = {
     "host": ["native/host/**", "skills/**", "assets/**"],
     "gpui": ["native/gpui/**", "native/guard/src/appkeep.rs", "assets/**", "i18n/**"],
-    "browser": ["native/gpui/**", "test/cef/**", "scripts/check-linux-archive.sh", "test/ci/check_linux_archive_test.sh"],
+    "browser": ["native/gpui/**", "test/cef/**"],
     "guard": ["native/guard/**", "native/host/src/update/**", "native/host/vendor/ed25519-compact/**"],
     "android": ["mobile/android/**", "test/mobile/**", "i18n/**", "scripts/i18n-android.py", "scripts/check-android-i18n.py", "scripts/i18n-check.py"],
     "windows": ["native/host/**", "native/gpui/**", "skills/**", "assets/**", "test/windows/**"],

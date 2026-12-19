@@ -1,0 +1,832 @@
+import Foundation
+import simd
+
+// Plots and models from the hub as GPU-ready geometry. Nothing is decided here: which chunks, their
+// order and what a tap says come from the hub, the layers' colours from the app's JavaScript.
+
+// CBOR, as much as plots use:
+// unsigned and negative ints, byte and text strings, arrays, maps. Keys 1
+// and 31 are the hub's dictionary words "t" and "key".
+enum Cbor {
+    static func decode(_ d: Data) -> Any? {
+        d.withUnsafeBytes { raw -> Any? in
+            let b = raw.bindMemory(to: UInt8.self)
+            var i = 0
+            func arg(_ ai: UInt8) -> Int? {
+                switch ai {
+                case 0..<24: return Int(ai)
+                case 24: guard i < b.count else { return nil }; i += 1; return Int(b[i - 1])
+                case 25: guard i + 1 < b.count else { return nil }; i += 2; return Int(b[i - 2]) << 8 | Int(b[i - 1])
+                case 26:
+                    guard i + 3 < b.count else { return nil }
+                    i += 4
+                    return Int(b[i - 4]) << 24 | Int(b[i - 3]) << 16 | Int(b[i - 2]) << 8 | Int(b[i - 1])
+                default: return nil
+                }
+            }
+            func item() -> Any? {
+                guard i < b.count else { return nil }
+                let h = b[i]
+                i += 1
+                guard let n = arg(h & 31) else { return nil }
+                switch h >> 5 {
+                case 0: return n
+                case 1: return -1 - n
+                case 2:
+                    guard i + n <= b.count else { return nil }
+                    i += n
+                    return Data(b[(i - n)..<i])
+                case 3:
+                    guard i + n <= b.count else { return nil }
+                    i += n
+                    return String(decoding: b[(i - n)..<i], as: UTF8.self)
+                case 4:
+                    var a: [Any] = []
+                    a.reserveCapacity(n)
+                    for _ in 0..<n { guard let x = item() else { return nil }; a.append(x) }
+                    return a
+                case 5:
+                    var o: [String: Any] = [:]
+                    for _ in 0..<n {
+                        guard let k = item(), let v = item() else { return nil }
+                        let key = (k as? Int).map { $0 == 1 ? "t" : $0 == 31 ? "key" : String($0) } ?? (k as? String ?? "")
+                        o[key] = v
+                    }
+                    return o
+                default: return nil
+                }
+            }
+            return item()
+        }
+    }
+}
+
+// Varints (7 bits a byte, low first) and zigzag, as Enc writes them.
+struct Varints {
+    let b: [UInt8]
+    var i = 0
+
+    init(_ d: Data) { b = [UInt8](d) }
+
+    private(set) var valid = true
+    var more: Bool { valid && i < b.count }
+
+    mutating func next() -> UInt32 {
+        var acc: UInt32 = 0
+        for index in 0..<5 {
+            let shift = UInt32(index * 7)
+            guard i < b.count else { valid = false; return 0 }
+            let v = b[i]; i += 1
+            guard shift < 28 || (v & 0xF0) == 0 else { valid = false; return 0 }
+            acc |= UInt32(v & 127) << shift
+            if v < 128 { return acc }
+        }
+        valid = false
+        return 0
+    }
+
+    mutating func signed() -> Int32 {
+        let z = next()
+        return Int32(bitPattern: (z >> 1) ^ (0 &- (z & 1)))
+    }
+}
+
+// One chunk, decoded once: capsules (ax ay bx by r, micrometres; a dot is
+// a capsule of no length) and fill triangles (x y, three per triangle);
+// and its pieces, for tap hit tests: each piece's info index (what the hub
+// is asked), its capsules and triangles, and its box.
+final class PlotChunk: @unchecked Sendable {
+    struct Piece {
+        let info: Int
+        let caps: Range<Int>
+        let tris: Range<Int>
+        let box: SIMD4<Float>
+    }
+
+    let layer: Int
+    let color: UInt32
+    let alpha: Float
+    // a tint (fills with a width): drawn in its own colour, not its layer's
+    let own: Bool
+    var caps: [Float] = []
+    var tris: [Float] = []
+    var pieces: [Piece] = []
+
+    init(layer: Int, color: UInt32, alpha: Float, own: Bool = false) {
+        self.layer = layer
+        self.color = color
+        self.alpha = alpha
+        self.own = own
+    }
+
+    static func decode(_ o: [String: Any]) -> PlotChunk {
+        let mode = o["m"] as? Int ?? 1
+        let c = PlotChunk(layer: o["l"] as? Int ?? 0, color: UInt32(o["c"] as? Int ?? 0), alpha: Float(o["a"] as? Int ?? 255) / 255,
+                          own: mode == 0 && (o["w"] as? Int ?? 0) != 0)
+        let r = Float(o["w"] as? Int ?? 0) / 2
+        var v = Varints(o["d"] as? Data ?? Data())
+        var px: Int32 = 0, py: Int32 = 0
+        func point() -> (Float, Float) {
+            px = px &+ v.signed()
+            py = py &+ v.signed()
+            return (Float(px), Float(py))
+        }
+        while v.more {
+            let info = Int(v.next())
+            let c0 = c.caps.count / 5, t0 = c.tris.count / 6
+            var pts: [Float] = []
+            if mode == 2 {
+                let (x, y) = point()
+                pts = [x, y]
+                c.caps += [x, y, x, y, r]
+            } else {
+                let n = Int(v.next())
+                pts.reserveCapacity(n * 2)
+                for _ in 0..<n where v.more { let (x, y) = point(); pts += [x, y] }
+                if mode == 0 { fan(pts, into: &c.tris) } else { path(pts, r, into: &c.caps) }
+            }
+            var lo = SIMD2<Float>(.infinity, .infinity), hi = -lo
+            for k in stride(from: 0, to: pts.count - 1, by: 2) {
+                lo = simd_min(lo, SIMD2(pts[k], pts[k + 1]))
+                hi = simd_max(hi, SIMD2(pts[k], pts[k + 1]))
+            }
+            let pad = mode == 0 ? 0 : r
+            c.pieces.append(Piece(info: info, caps: c0..<(c.caps.count / 5), tris: t0..<(c.tris.count / 6),
+                                  box: SIMD4(lo.x - pad, lo.y - pad, hi.x + pad, hi.y + pad)))
+        }
+        return c
+    }
+
+    static func path(_ p: [Float], _ r: Float, into caps: inout [Float]) {
+        if p.count == 2 { caps += [p[0], p[1], p[0], p[1], r]; return }
+        var k = 2
+        while k + 1 < p.count {
+            caps += [p[k - 2], p[k - 1], p[k], p[k + 1], r]
+            k += 2
+        }
+    }
+
+    // a polygon as a triangle fan, turned counter-clockwise, so the
+    // stencil's winding count fills every polygon of a layer as one union.
+    // Accumulate shifted signed area in Double so small teardrops at large board
+    // coordinates (e.g. 150,000 um) never lose sign precision in Float32.
+    static func fan(_ p: [Float], into tris: inout [Float]) {
+        let n = p.count / 2
+        guard n >= 3 else { return }
+        let x0 = Double(p[0]), y0 = Double(p[1])
+        var area: Double = 0
+        for k in 0..<n {
+            let j = (k + 1) % n
+            area += (Double(p[2 * k]) - x0) * (Double(p[2 * j + 1]) - y0)
+                - (Double(p[2 * j]) - x0) * (Double(p[2 * k + 1]) - y0)
+        }
+        for k in 1..<(n - 1) {
+            let (a, b) = area >= 0 ? (k, k + 1) : (k + 1, k)
+            tris += [p[0], p[1], p[2 * a], p[2 * a + 1], p[2 * b], p[2 * b + 1]]
+        }
+    }
+
+    // how close a piece comes to (x, y), micrometres (0 inside a fill)
+    func distance(_ p: Piece, _ x: Float, _ y: Float) -> Float {
+        var best = Float.infinity
+        var k = p.caps.lowerBound * 5
+        while k < p.caps.upperBound * 5 {
+            let a = SIMD2(caps[k], caps[k + 1]), b = SIMD2(caps[k + 2], caps[k + 3]), q = SIMD2(x, y)
+            let ba = b - a
+            let h = simd_clamp(simd_dot(q - a, ba) / max(simd_dot(ba, ba), 1e-6), 0, 1)
+            best = min(best, simd_length(q - a - ba * h) - caps[k + 4])
+            k += 5
+        }
+        // inside a polygon: its fan's signed triangles containing the point sum to non-zero
+        var wind = 0
+        k = p.tris.lowerBound * 6
+        while k < p.tris.upperBound * 6 {
+            let a = SIMD2(tris[k], tris[k + 1]), b = SIMD2(tris[k + 2], tris[k + 3]), c = SIMD2(tris[k + 4], tris[k + 5])
+            func side(_ u: SIMD2<Float>, _ v: SIMD2<Float>) -> Float { (v.x - u.x) * (y - u.y) - (v.y - u.y) * (x - u.x) }
+            let s0 = side(a, b), s1 = side(b, c), s2 = side(c, a)
+            if (s0 >= 0 && s1 >= 0 && s2 >= 0) || (s0 <= 0 && s1 <= 0 && s2 <= 0) {
+                let sign = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+                wind += sign >= 0 ? 1 : -1
+            }
+            k += 6
+        }
+        return wind != 0 ? 0 : best
+    }
+}
+
+// A connected solid body inside a 3D mesh (same-color spatially disconnected bodies split cleanly).
+struct MeshBody: Equatable, Identifiable, Sendable {
+    let id: Int
+    let name: String
+    let color: UInt32
+    let vertexStart: Int
+    let vertexCount: Int
+    let edgeStart: Int
+    let edgeCount: Int
+    var triangleCount: Int { vertexCount / 3 }
+
+    init(id: Int, name: String, color: UInt32, vertexStart: Int, vertexCount: Int, edgeStart: Int = 0, edgeCount: Int = 0) {
+        self.id = id; self.name = name; self.color = color
+        self.vertexStart = vertexStart; self.vertexCount = vertexCount
+        self.edgeStart = edgeStart; self.edgeCount = edgeCount
+    }
+}
+
+// A 3D model (Solid): triangles in board axes, micrometres, with a colour
+// each; normals are the triangles' own.
+struct PlotMesh: @unchecked Sendable {
+    /// The body that stands for all the small ones together.
+    static let restName = "Other"
+    let verts: [Float]      // x y z nx ny nz, per vertex
+    let colors: [UInt32]    // per vertex, 0xRRGGBB
+    let box: [Float]        // x0 y0 z0 x1 y1 z1
+    let bodies: [MeshBody]
+    let edges: [Float]      // ax ay az bx by bz, per sharp crease edge (>30 deg dihedral or boundary)
+
+    init(verts: [Float], colors: [UInt32], box: [Float], bodies: [MeshBody] = [], edges: [Float] = []) {
+        self.verts = verts
+        self.colors = colors
+        self.box = box
+        self.bodies = bodies
+        self.edges = edges
+    }
+
+    static func decode(_ o: [String: Any], cancelled: () -> Bool = { false }) throws -> PlotMesh {
+        let n = o["n"] as? Int ?? 0
+        guard n > 0, n <= (64 << 20) / 84, let bytes = o["mesh"] as? Data, bytes.count >= n * 10 else {
+            throw NSError(domain: "PlotMesh", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid or oversized model"])
+        }
+        let b = (o["box3"] as? [Int] ?? []).map { Float(Int32(truncatingIfNeeded: $0)) * 10 }
+        var v = Varints(o["mesh"] as? Data ?? Data())
+        // written in place: no array per triangle (a 45k-triangle board decodes in a few milliseconds on a phone)
+        var verts = [Float](repeating: 0, count: n * 18), colors = [UInt32](repeating: 0, count: n * 3)
+        var color: UInt32 = 0, px: Int32 = 0, py: Int32 = 0, pz: Int32 = 0
+        for triangle in 0..<n {
+            if triangle % 256 == 0 && cancelled() { throw CancellationError() }
+            color ^= v.next()
+            @inline(__always) func corner() -> SIMD3<Float> { px = px &+ v.signed(); py = py &+ v.signed(); pz = pz &+ v.signed(); return SIMD3(Float(px), Float(py), Float(pz)) * 10 }
+            let a = corner(), b = corner(), c = corner()
+            guard v.valid else { throw NSError(domain: "PlotMesh", code: 2, userInfo: [NSLocalizedDescriptionKey: "Incomplete model"]) }
+            let nrm = simd_normalize(simd_cross(b - a, c - a))
+            let nn = nrm.x.isNaN ? SIMD3<Float>(0, 0, 1) : nrm
+            var at = triangle * 18
+            for q in [a, b, c] { verts[at] = q.x; verts[at + 1] = q.y; verts[at + 2] = q.z; verts[at + 3] = nn.x; verts[at + 4] = nn.y; verts[at + 5] = nn.z; at += 6 }
+            colors[triangle * 3] = color; colors[triangle * 3 + 1] = color; colors[triangle * 3 + 2] = color
+        }
+        guard !v.more, v.valid else { throw NSError(domain: "PlotMesh", code: 3, userInfo: [NSLocalizedDescriptionKey: "Unexpected model bytes"]) }
+        let (packedVerts, packedColors, rawBodies) = Self.extractBodies(verts: verts, colors: colors, cancelled: cancelled)
+        let (edges, bodiesWithEdges) = Self.extractCreaseEdges(verts: packedVerts, bodies: rawBodies, cancelled: cancelled)
+        return PlotMesh(verts: packedVerts, colors: packedColors, box: b.count == 6 ? b : [], bodies: bodiesWithEdges, edges: edges)
+    }
+
+    /// Extracts geometric sharp feature edges (>30° dihedral angle between adjacent triangles, or boundary edges)
+    /// grouped per body so `Edges` mode draws crisp CAD feature lines without triangulation diagonals.
+    static func extractCreaseEdges(verts: [Float], bodies: [MeshBody], cancelled: () -> Bool = { false }) -> ([Float], [MeshBody]) {
+        let totalVerts = verts.count / 6
+        guard totalVerts >= 3, totalVerts / 3 <= 200_000 else { return ([], bodies) }
+        struct QPt: Hashable, Comparable {
+            let x: Int32, y: Int32, z: Int32
+            static func < (a: QPt, b: QPt) -> Bool {
+                if a.x != b.x { return a.x < b.x }
+                if a.y != b.y { return a.y < b.y }
+                return a.z < b.z
+            }
+        }
+        struct EdgeKey: Hashable { let a: QPt, b: QPt }
+        struct EdgeRec {
+            let ax: Float, ay: Float, az: Float
+            let bx: Float, by: Float, bz: Float
+            let n: SIMD3<Float>
+            var sharp: Bool
+            var count: Int
+        }
+        let cosThresh: Float = 0.8660254 // cos(30 deg)
+        let effectiveBodies: [MeshBody] = bodies.isEmpty
+            ? [MeshBody(id: 0, name: "Body 1", color: 0x808080, vertexStart: 0, vertexCount: totalVerts)]
+            : bodies
+        var outEdges: [Float] = []
+        var outBodies: [MeshBody] = []
+        outBodies.reserveCapacity(effectiveBodies.count)
+        for body in effectiveBodies {
+            let eStart = outEdges.count / 6
+            let tStart = body.vertexStart / 3
+            let tEnd = (body.vertexStart + body.vertexCount) / 3
+            var map: [EdgeKey: EdgeRec] = [:]
+            map.reserveCapacity(min((tEnd - tStart) * 2, 65_536))
+            for t in tStart..<tEnd {
+                if t & 1023 == 0 && cancelled() { return ([], bodies) }
+                let b0 = t * 18
+                let p0 = SIMD3(verts[b0], verts[b0 + 1], verts[b0 + 2])
+                let p1 = SIMD3(verts[b0 + 6], verts[b0 + 7], verts[b0 + 8])
+                let p2 = SIMD3(verts[b0 + 12], verts[b0 + 13], verts[b0 + 14])
+                let n = SIMD3(verts[b0 + 3], verts[b0 + 4], verts[b0 + 5])
+                let q0 = QPt(x: Int32(clamping: Int64(p0.x.rounded())), y: Int32(clamping: Int64(p0.y.rounded())), z: Int32(clamping: Int64(p0.z.rounded())))
+                let q1 = QPt(x: Int32(clamping: Int64(p1.x.rounded())), y: Int32(clamping: Int64(p1.y.rounded())), z: Int32(clamping: Int64(p1.z.rounded())))
+                let q2 = QPt(x: Int32(clamping: Int64(p2.x.rounded())), y: Int32(clamping: Int64(p2.y.rounded())), z: Int32(clamping: Int64(p2.z.rounded())))
+                let pairs: [(QPt, QPt, SIMD3<Float>, SIMD3<Float>)] = [(q0, q1, p0, p1), (q1, q2, p1, p2), (q2, q0, p2, p0)]
+                for (qa, qb, pa, pb) in pairs {
+                    guard qa != qb else { continue }
+                    let key = qa < qb ? EdgeKey(a: qa, b: qb) : EdgeKey(a: qb, b: qa)
+                    if var rec = map[key] {
+                        rec.count += 1
+                        if simd_dot(rec.n, n) < cosThresh { rec.sharp = true }
+                        map[key] = rec
+                    } else {
+                        map[key] = EdgeRec(ax: pa.x, ay: pa.y, az: pa.z, bx: pb.x, by: pb.y, bz: pb.z, n: n, sharp: false, count: 1)
+                    }
+                }
+            }
+            for rec in map.values where rec.sharp || rec.count == 1 {
+                outEdges += [rec.ax, rec.ay, rec.az, rec.bx, rec.by, rec.bz]
+            }
+            let eCount = (outEdges.count / 6) - eStart
+            outBodies.append(MeshBody(id: body.id, name: body.name, color: body.color, vertexStart: body.vertexStart, vertexCount: body.vertexCount, edgeStart: eStart, edgeCount: eCount))
+        }
+        return (outEdges, bodies.isEmpty ? [] : outBodies)
+    }
+
+    /// Splits a mesh into connected solid bodies by quantized vertex positions + RGB color so even
+    /// spatially disconnected bodies with the same color can be toggled independently. Reorders
+    /// vertices/colors so each body is a single contiguous range for zero-overhead GPU draws.
+    static func extractBodies(verts: [Float], colors: [UInt32], cancelled: () -> Bool = { false }) -> ([Float], [UInt32], [MeshBody]) {
+        let triCount = colors.count / 3
+        guard triCount > 0, triCount <= 200_000, verts.count == triCount * 18 else {
+            return (verts, colors, [])
+        }
+        struct VertKey: Hashable {
+            let x: Int32
+            let y: Int32
+            let z: Int32
+            let rgb: UInt32
+        }
+        var parent = Array(0..<triCount)
+        var rank = [UInt8](repeating: 0, count: triCount)
+        func find(_ x: Int) -> Int {
+            var r = x
+            while parent[r] != r { r = parent[r] }
+            var c = x
+            while parent[c] != r { let n = parent[c]; parent[c] = r; c = n }
+            return r
+        }
+        func unite(_ a: Int, _ b: Int) {
+            let ra = find(a), rb = find(b)
+            guard ra != rb else { return }
+            if rank[ra] < rank[rb] { parent[ra] = rb }
+            else if rank[ra] > rank[rb] { parent[rb] = ra }
+            else { parent[rb] = ra; rank[ra] &+= 1 }
+        }
+        var owner: [VertKey: Int] = [:]
+        owner.reserveCapacity(min(triCount * 2, 131_072))
+        for t in 0..<triCount {
+            if t & 1023 == 0 && cancelled() { return (verts, colors, []) }
+            let rgb = colors[t * 3] & 0x00FF_FFFF
+            let base = t * 18
+            for k in 0..<3 {
+                let o = base + k * 6
+                let key = VertKey(
+                    x: Int32(clamping: Int64(verts[o].rounded())),
+                    y: Int32(clamping: Int64(verts[o + 1].rounded())),
+                    z: Int32(clamping: Int64(verts[o + 2].rounded())),
+                    rgb: rgb
+                )
+                if let prev = owner[key] { unite(prev, t) } else { owner[key] = t }
+            }
+        }
+        var compTris: [Int: [Int]] = [:]
+        var compSum: [Int: SIMD3<Double>] = [:]
+        for t in 0..<triCount {
+            let r = find(t)
+            compTris[r, default: []].append(t)
+            let base = t * 18
+            let cx = Double(verts[base] + verts[base + 6] + verts[base + 12]) / 3.0
+            let cy = Double(verts[base + 1] + verts[base + 7] + verts[base + 13]) / 3.0
+            let cz = Double(verts[base + 2] + verts[base + 8] + verts[base + 14]) / 3.0
+            compSum[r, default: .zero] += SIMD3(cx, cy, cz)
+        }
+        guard compTris.count > 1 else {
+            let c0 = colors[0] & 0x00FF_FFFF
+            return (verts, colors, [MeshBody(id: 0, name: "Body 1", color: c0, vertexStart: 0, vertexCount: triCount * 3)])
+        }
+        struct RawComp {
+            let root: Int
+            let tris: [Int]
+            let color: UInt32
+            let centroid: SIMD3<Double>
+        }
+        var comps = compTris.map { root, tris -> RawComp in
+            let sum = compSum[root] ?? .zero
+            let inv = 1.0 / Double(max(tris.count, 1))
+            return RawComp(root: root, tris: tris, color: colors[tris[0] * 3] & 0x00FF_FFFF, centroid: sum * inv)
+        }
+        // Deterministic order: largest body first, then spatial centroid (X, Y, Z), then color.
+        comps.sort { a, b in
+            if a.tris.count != b.tris.count { return a.tris.count > b.tris.count }
+            if abs(a.centroid.x - b.centroid.x) > 1.0 { return a.centroid.x < b.centroid.x }
+            if abs(a.centroid.y - b.centroid.y) > 1.0 { return a.centroid.y < b.centroid.y }
+            if abs(a.centroid.z - b.centroid.z) > 1.0 { return a.centroid.z < b.centroid.z }
+            return a.color < b.color
+        }
+        let maxBodies = 24
+        var groups: [(name: String, color: UInt32, tris: [Int])] = []
+        if comps.count <= maxBodies {
+            for (idx, c) in comps.enumerated() {
+                groups.append(("Body \(idx + 1)", c.color, c.tris))
+            }
+        } else {
+            for idx in 0..<(maxBodies - 1) {
+                let c = comps[idx]
+                groups.append(("Body \(idx + 1)", c.color, c.tris))
+            }
+            let rest = comps[(maxBodies - 1)...].flatMap { $0.tris }
+            groups.append((restName, comps[maxBodies - 1].color, rest))
+        }
+        var outVerts = [Float](repeating: 0, count: verts.count)
+        var outColors = [UInt32](repeating: 0, count: colors.count)
+        var bodies: [MeshBody] = []
+        bodies.reserveCapacity(groups.count)
+        var dstTri = 0
+        for (idx, g) in groups.enumerated() {
+            let vStart = dstTri * 3
+            for srcTri in g.tris {
+                let sV = srcTri * 18, dV = dstTri * 18
+                for k in 0..<18 { outVerts[dV + k] = verts[sV + k] }
+                let sC = srcTri * 3, dC = dstTri * 3
+                outColors[dC] = colors[sC]
+                outColors[dC + 1] = colors[sC + 1]
+                outColors[dC + 2] = colors[sC + 2]
+                dstTri += 1
+            }
+            bodies.append(MeshBody(id: idx, name: g.name, color: g.color, vertexStart: vStart, vertexCount: g.tris.count * 3))
+        }
+        return (outVerts, outColors, bodies)
+    }
+    /// A model's id: FNV-1a, 64 bits, of its wire bytes, as 16 hex digits (the hub's plot::mesh_id).
+    static func id(_ d: Data) -> String {
+        var h: UInt64 = 0xcbf29ce484222325
+        for b in d { h = (h ^ UInt64(b)) &* 0x100000001b3 }
+        return String(format: "%016llx", h)
+    }
+}
+
+/// The last model each view showed, as the hub sent it, in the app's caches: shown at once when the view opens again, and not
+/// downloaded again while the hub's model is the same. The newest few are kept.
+enum MeshDisk {
+    private static let most = 8
+    private static var dir: URL? {
+        guard let c = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let d = c.appendingPathComponent("models", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+    private static func file(_ source: String) -> URL? { dir?.appendingPathComponent(PlotMesh.id(Data(source.utf8)) + ".plist") }
+    /// The frame's own fields and its id, so PlotMesh.decode reads it as it reads the wire.
+    static func load(_ source: String) -> [String: Any]? {
+        guard !source.isEmpty, let f = file(source), let d = try? Data(contentsOf: f),
+              let o = try? PropertyListSerialization.propertyList(from: d, format: nil) as? [String: Any],
+              o["mesh"] is Data, o["key"] is String, o["id"] is String else { return nil }
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: f.path)
+        return o
+    }
+    static func save(_ source: String, _ frame: [String: Any]) {
+        guard !source.isEmpty, let f = file(source), let dir, let mesh = frame["mesh"] as? Data else { return }
+        var o = frame.filter { ["key", "n", "box3", "mesh"].contains($0.key) }
+        o["id"] = PlotMesh.id(mesh)
+        guard let d = try? PropertyListSerialization.data(fromPropertyList: o, format: .binary, options: 0) else { return }
+        try? d.write(to: f, options: .atomic)
+        func age(_ u: URL) -> Date { (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast }
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        for u in files.sorted(by: { age($0) > age($1) }).dropFirst(most) { try? FileManager.default.removeItem(at: u) }
+    }
+    /// How `viewer.watch {kept}` names the model held of `source`; "" for none.
+    static func token(_ source: String) -> String {
+        guard let o = load(source), let key = o["key"] as? String, let id = o["id"] as? String else { return "" }
+        return key + "\t" + id
+    }
+}
+
+// What the renderer draws: the chunks in paint order and which of them just arrived (they fade in),
+// the box, the board's rectangle (x0 > x1 for a schematic) and thickness. fam: the file the source is
+// a version of; versions of one file share it.
+struct PlotFrame {
+    let key: String
+    let fam: String
+    let note: String
+    let warn: Bool
+    let box: [Float]
+    let edge: [Float]
+    let thick: Float
+    let chunks: [PlotChunk]
+    let fresh: Set<Int>
+}
+
+/// Standard CAD camera presets with explicit pole-safe orthonormal bases.
+enum CameraPreset: String {
+    case iso, top, bottom, front, back, right, left
+
+    /// Explicit pole-safe (forward, up) vectors in the world right-handed Z-up frame.
+    var basis: (f: SIMD3<Float>, u: SIMD3<Float>) {
+        switch self {
+        case .iso:
+            let yaw: Float = 0.5, pitch: Float = 0.6154797 // atan(1/sqrt(2)) true isometric elevation
+            return (SIMD3(-sin(yaw) * cos(pitch), cos(yaw) * cos(pitch), -sin(pitch)), SIMD3(0, 0, 1))
+        case .top:    return (SIMD3(0, 0, -1), SIMD3(0, 1, 0))
+        case .bottom: return (SIMD3(0, 0, 1), SIMD3(0, -1, 0))
+        case .front:  return (SIMD3(0, 1, 0), SIMD3(0, 0, 1))
+        case .back:   return (SIMD3(0, -1, 0), SIMD3(0, 0, 1))
+        case .right:  return (SIMD3(-1, 0, 0), SIMD3(0, 0, 1))
+        case .left:   return (SIMD3(1, 0, 0), SIMD3(0, 0, 1))
+        }
+    }
+}
+
+/// How a model is drawn; the shader reads the number.
+enum CADShadingMode: Int {
+    case shaded = 0
+    case edges = 1
+    case xray = 2
+    case wire = 3
+}
+
+// a 3D camera turning freely about a pivot (a board's rectangle's centre), like
+// SolidWorks, in a right-handed world where the board's y is flipped
+// (KiCad's y points down the screen), micrometres. r, u, f: the view's
+// right, up and forward; pan: in the view plane; dist: from the eye to the
+// pivot's depth
+struct Orbit {
+    var pivot = SIMD3<Float>(0, 0, 0)
+    var r = SIMD3<Float>(1, 0, 0)
+    var u = SIMD3<Float>(0, 0, 1)
+    var f = SIMD3<Float>(0, 1, 0)
+    var pan = SIMD2<Float>(0, 0)
+    var dist: Float = 100_000
+    var fov: Float = 35
+    var ortho: Bool = false
+
+    var target: SIMD3<Float> { pivot + r * pan.x + u * pan.y }
+    var eye: SIMD3<Float> { target - f * dist }
+
+    // world units per point (or pixel) at the pivot's depth, in a view h tall
+    // Identical in Perspective and Orthographic so switching preserves screen scale.
+    func unit(_ h: Float) -> Float { dist * 2 * tan(fov * .pi / 360) / max(h, 1) }
+
+    // looking at the pivot from yaw and pitch (radians), world z up (pole-safe at ±pi/2)
+    mutating func aim(yaw: Float, pitch: Float) {
+        let cp = cos(pitch)
+        f = SIMD3(-sin(yaw) * cp, cos(yaw) * cp, -sin(pitch))
+        if abs(cp) < 1e-4 {
+            // At the poles, choose a continuous reference up aligned with yaw so cross(f, u) never degenerates.
+            let sign: Float = pitch >= 0 ? 1 : -1
+            u = SIMD3(-sin(yaw) * sign, cos(yaw) * sign, 0)
+        } else {
+            u = SIMD3(0, 0, 1)
+        }
+        square()
+    }
+
+    mutating func applyPreset(_ preset: CameraPreset) {
+        let b = preset.basis
+        f = b.f
+        u = b.u
+        pan = .zero
+        square()
+    }
+
+    /// Proper right-handed orientation quaternion for (r, u, -f) basis (det == +1).
+    var orientation: simd_quatf {
+        simd_quatf(float3x3(columns: (r, u, -f)))
+    }
+
+    mutating func setOrientation(_ q: simd_quatf) {
+        let m = float3x3(simd_normalize(q))
+        r = m.columns.0
+        u = m.columns.1
+        f = -m.columns.2
+        square()
+    }
+
+    // orthonormal again (no drift, pole-safe): f, then r = f x u, u = r x f
+    private mutating func square() {
+        let fl = simd_length(f)
+        f = fl > 1e-6 ? f / fl : SIMD3(0, 1, 0)
+        var cr = simd_cross(f, u)
+        if simd_length_squared(cr) < 1e-8 {
+            let fallback = abs(f.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
+            cr = simd_cross(f, fallback)
+        }
+        r = simd_normalize(cr)
+        u = simd_normalize(simd_cross(r, f))
+    }
+
+    // the view turned by a about a unit axis (the model turns by -a)
+    private mutating func turn(_ k: SIMD3<Float>, _ a: Float) {
+        let q = simd_quatf(angle: a, axis: k)
+        r = q.act(r)
+        u = q.act(u)
+        f = q.act(f)
+        square()
+    }
+
+    // a finger moved m on screen, radians per unit: the model under it follows
+    mutating func spin(_ m: SIMD2<Float>, _ k: Float) {
+        let l = simd_length(m)
+        guard l > 1e-6 else { return }
+        turn((u * m.x + r * m.y) / l, -l * k)
+    }
+
+    // the point under the fingers at the pivot's depth moves with them (s: world per unit)
+    mutating func move(_ m: SIMD2<Float>, _ s: Float) { pan += SIMD2(-m.x, m.y) * s }
+
+    // dist over k, keeping the point at p (world units from the view's centre) where it is
+    // within 1/60 and 20 times the fitted distance (home), so any model's
+    // size zooms alike
+    var home: Float = 0
+
+    mutating func zoom(_ k: Float, _ p: SIMD2<Float>) {
+        guard k.isFinite, k > 0.01 else { return }
+        let d = min(max(dist / k, home > 0 ? home / 60 : 2_000), home > 0 ? home * 20 : 5_000_000)
+        pan += p * (1 - d / dist)
+        dist = d
+    }
+
+    func proj(_ aspect: Float) -> float4x4 {
+        let safeAspect = max(aspect, 0.01)
+        if ortho {
+            let hh = max(dist * tan(fov * .pi / 360), 1)
+            let hw = max(hh * safeAspect, 1)
+            let span = max(home > 0 ? home * 12 : dist * 12, dist * 10, 500_000)
+            let n = dist - span
+            let fa = dist + span
+            let invSpan = 1 / max(fa - n, 1)
+            return float4x4(columns: (
+                SIMD4(1 / hw, 0, 0, 0),
+                SIMD4(0, 1 / hh, 0, 0),
+                SIMD4(0, 0, -invSpan, 0),
+                SIMD4(0, 0, -n * invSpan, 1)
+            ))
+        }
+        let f = 1 / tan(fov * .pi / 360), n = max(dist * 0.01, 1), fa = dist * 20 + 1_000_000
+        return float4x4(columns: (SIMD4(f / safeAspect, 0, 0, 0), SIMD4(0, f, 0, 0), SIMD4(0, 0, fa / (n - fa), -1), SIMD4(0, 0, n * fa / (n - fa), 0)))
+    }
+
+    var view: float4x4 {
+        let e = eye
+        return float4x4(columns: (SIMD4(r.x, u.x, -f.x, 0), SIMD4(r.y, u.y, -f.y, 0), SIMD4(r.z, u.z, -f.z, 0),
+                                  SIMD4(-simd_dot(r, e), -simd_dot(u, e), simd_dot(f, e), 1)))
+    }
+
+    // board micrometres to clip space
+    func mvp(_ aspect: Float) -> float4x4 {
+        proj(aspect) * view * float4x4(diagonal: SIMD4(1, -1, 1, 1))
+    }
+}
+
+/// Smooth shortest-arc SLERP camera transition with cubic ease-out.
+struct OrbitTransition {
+    let from: Orbit
+    let to: Orbit
+    let startTime: Double
+    let duration: Double
+
+    init(from: Orbit, to: Orbit, startTime: Double, duration: Double = 0.28) {
+        self.from = from
+        self.to = to
+        self.startTime = startTime
+        self.duration = max(duration, 0)
+    }
+
+    func sample(at now: Double) -> (orbit: Orbit, done: Bool) {
+        let raw: Float = duration > 0 ? Float(min(max((now - startTime) / duration, 0), 1)) : 1
+        if raw >= 1 { return (to, true) }
+        let inv = 1 - raw
+        let ease = 1 - inv * inv * inv
+        var out = to
+        out.pivot = simd_mix(from.pivot, to.pivot, SIMD3(repeating: ease))
+        out.pan = simd_mix(from.pan, to.pan, SIMD2(repeating: ease))
+        let d0 = max(from.dist, 1), d1 = max(to.dist, 1)
+        out.dist = exp(log(d0) + (log(d1) - log(d0)) * ease)
+        out.setOrientation(simd_slerp(from.orientation, to.orientation, ease))
+        return (out, false)
+    }
+}
+
+/// Pure, unit-testable multi-touch gesture state machine for 3D CAD navigation:
+/// - 1-finger drag: orbit + smoothed release inertia velocity
+/// - 2-finger drag + pinch: simultaneous pan + zoom-to-pinch-center
+/// - 1->2 and 2->1 touch-count transitions: zero centroid-jump spike; on 2->1 re-anchors the remaining
+///   finger with a small deliberate-movement deadzone (6pt) so subsequent dragging orbits smoothly.
+enum OrbitGestureAction: Equatable {
+    case none
+    case orbit(SIMD2<Float>)
+    case pan(SIMD2<Float>)
+}
+
+struct OrbitGestureEngine {
+    static let reanchorDeadzone: Float = 6.0
+    static let maxInertiaSpeed: Float = 2400.0
+    static let minInertiaSpeed: Float = 45.0
+    static let stopInertiaSpeed: Float = 6.0
+    static let pauseCutoffSeconds: Double = 0.085
+
+    private(set) var activeTouches: Int = 0
+    private(set) var wasMultiTouch: Bool = false
+    private(set) var reanchorRemaining: Float = 0
+    private var reanchorAccum = SIMD2<Float>(0, 0)
+    private(set) var smoothedVelocity = SIMD2<Float>(0, 0)
+    private(set) var lastMoveTime: Double = 0
+
+    mutating func begin(touches: Int, now: Double = 0) {
+        activeTouches = max(touches, 0)
+        wasMultiTouch = touches >= 2
+        reanchorRemaining = 0
+        reanchorAccum = .zero
+        smoothedVelocity = .zero
+        lastMoveTime = now
+    }
+
+    mutating func pan(delta: SIMD2<Float>, touches: Int, dt: Float, now: Double = 0) -> OrbitGestureAction {
+        guard touches > 0 else { return .none }
+        if touches != activeTouches {
+            let prev = activeTouches
+            activeTouches = touches
+            smoothedVelocity = .zero
+            if touches >= 2 {
+                wasMultiTouch = true
+                reanchorRemaining = 0
+                reanchorAccum = .zero
+            } else if prev >= 2 && touches == 1 {
+                // Re-anchor remaining finger: discard centroid-jump frame and require deliberate travel before orbiting.
+                reanchorRemaining = Self.reanchorDeadzone
+                reanchorAccum = .zero
+            }
+            return .none
+        }
+        if touches >= 2 {
+            wasMultiTouch = true
+            if now > 0 { lastMoveTime = now }
+            return .pan(delta)
+        }
+        // Single finger
+        if reanchorRemaining > 0 {
+            reanchorAccum += delta
+            let mag = simd_length(reanchorAccum)
+            if mag <= reanchorRemaining { return .none }
+            // Emit only the deliberate travel past the deadzone so there is zero snap.
+            let excess = reanchorAccum * ((mag - reanchorRemaining) / mag)
+            reanchorRemaining = 0
+            reanchorAccum = .zero
+            wasMultiTouch = false
+            if now > 0 { lastMoveTime = now }
+            updateVelocity(delta: excess, dt: dt)
+            return .orbit(excess)
+        }
+        if simd_length(delta) > 0.25 && now > 0 { lastMoveTime = now }
+        updateVelocity(delta: delta, dt: dt)
+        return .orbit(delta)
+    }
+
+    mutating func pinch(scale: Float, touches: Int) -> Float? {
+        guard touches >= 2, scale.isFinite, scale > 0.01 else { return nil }
+        wasMultiTouch = true
+        return scale
+    }
+
+    mutating func end(velocity: SIMD2<Float>, reduceMotion: Bool, now: Double = 0) -> SIMD2<Float> {
+        defer {
+            activeTouches = 0
+            reanchorRemaining = 0
+            reanchorAccum = .zero
+            smoothedVelocity = .zero
+            lastMoveTime = 0
+        }
+        guard !reduceMotion, !wasMultiTouch, reanchorRemaining <= 0 else { return .zero }
+        if now > 0 && lastMoveTime > 0 && (now - lastMoveTime) > Self.pauseCutoffSeconds {
+            return .zero
+        }
+        let candidate = simd_length(smoothedVelocity) > 1 ? smoothedVelocity : velocity
+        let speed = simd_length(candidate)
+        guard speed >= Self.minInertiaSpeed else { return .zero }
+        if speed > Self.maxInertiaSpeed {
+            return candidate * (Self.maxInertiaSpeed / speed)
+        }
+        return candidate
+    }
+
+    mutating func reset() {
+        activeTouches = 0
+        wasMultiTouch = false
+        reanchorRemaining = 0
+        reanchorAccum = .zero
+        smoothedVelocity = .zero
+        lastMoveTime = 0
+    }
+
+    private mutating func updateVelocity(delta: SIMD2<Float>, dt: Float) {
+        let clampedDt = max(dt, 1.0 / 240.0)
+        let inst = delta / clampedDt
+        if simd_length(smoothedVelocity) < 1e-3 {
+            smoothedVelocity = inst
+        } else {
+            smoothedVelocity = smoothedVelocity * 0.65 + inst * 0.35
+        }
+    }
+}

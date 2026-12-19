@@ -435,11 +435,12 @@ fn released(cwd: &str) -> Option<(String, Value)> {
         if best.as_ref().map_or(true, |b| (date.as_str(), tag.as_str()) > (b.0.as_str(), b.1.as_str())) { if let Some(md) = release::released_md(&dir, &text) { best = Some((date, tag, md, text)) } }
     }
     let (_, tag, md, text) = best?;
-    Some((md, json!({"tag": tag, "rel": format!(".backplane/releases/{tag}"), "manifest": serde_json::from_str::<Value>(&text).unwrap_or(Value::Null)})))
+    Some((md, json!({"tag": tag, "rel": format!(".backplane/releases/{tag}"), "dir": format!("{root}/{tag}"), "manifest": serde_json::from_str::<Value>(&text).unwrap_or(Value::Null)})))
 }
 fn released_report(thread: &str, cwd: &str) -> Value {
     let mut r = rel_report(thread, "", "");
-    if let Some((md, data)) = released(cwd) { r["report"]["md"] = json!(md); r["report"]["release"] = data; }
+    // a release made in the thread's own worktree first, else the design's
+    if let Some((md, data)) = released(cwd).or_else(|| { let at = super::kicad::canonical::design_root(cwd); if at == cwd { None } else { released(&at) } }) { r["report"]["md"] = json!(md); r["report"]["release"] = data; }
     r
 }
 
@@ -480,7 +481,8 @@ impl RpcHandler for Rv {
             let cwd = cwd_p.to_string_lossy().into_owned();
             let home = hub.cfg.home.to_string_lossy().into_owned();
             match method {
-                "review.bom" => reply(true, bom_job(hub, thread, &cwd, j.get_str("a", ""), j.get_str("b", "")).await),
+                // the parts are the design's, which a hardware project's thread has in the main checkout and not in its code worktree
+                "review.bom" => { let at = super::kicad::canonical::design_root(&cwd); reply(true, bom_job(hub, thread, &at, j.get_str("a", ""), j.get_str("b", "")).await) }
                 "review.checks" => {
                     let commit = j.get_str("commit", "");
                     if commit.starts_with('-') { return reply(false, json!({"error":"no project folder"})) }

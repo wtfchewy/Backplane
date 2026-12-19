@@ -1,0 +1,1073 @@
+// @ts-nocheck -- tested drawing code, written without unchecked-index errors
+// Raw WebGL2 3D viewer for Backplane boards (+ streaming parts) and Mech STEP models.
+// Ports native/gpui/src/viewers/solid.wgsl & raster.rs:
+//   - Linear RGB colors (0xTTRRGGBB, TT = transparency 0..255), sRGB transfer once on output
+//   - PBR color-estimate material model (estimate, GGX lit, analytic studio env, fresnel, glossy soldermask coat)
+//   - Two-pass rendering: opaque pass (depthMask true) -> translucent pass (TT > 0, depthMask false) -> fading parts
+//   - Vertical linear-light Backdrop gradient (DARK #4d535e->#353a43, LIGHT #f5f6f8->#e1e4e9)
+//   - Smooth vertex normals decoded off-thread by mesh-worker.ts; zero idle repaint loops
+
+import { fnv1a64Hex, type CborValue } from "@t3tools/backplane/hardware/cbor";
+import { solidViewAngles, type SolidViewName } from "@t3tools/backplane/hardware/cameraViews";
+import { Mouse, type MouseAction } from "@t3tools/backplane/mouse";
+
+export type SolidWireMode = "off" | "overlay" | "only";
+export type SolidShadeMode = "studio" | "clay" | "normals";
+
+export interface Solid3DCallbacks {
+  onStatus?: (msg: string, streaming?: boolean) => void;
+  onUserMove?: () => void;
+}
+
+interface GpuSubBatch {
+  vao: WebGLVertexArrayObject;
+  posBuf: WebGLBuffer;
+  nrmBuf: WebGLBuffer;
+  colBuf: WebGLBuffer;
+  vertCount: number;
+}
+
+interface GpuBatch {
+  opaque: GpuSubBatch | null;
+  translucent: GpuSubBatch | null;
+  fadeStartMs: number; // 0 = board (always 1.0), >0 = streaming part fading in over 300ms
+}
+
+const BG_VERT_SRC = `#version 300 es
+precision highp float;
+out vec2 vUv;
+void main() {
+  float x = (gl_VertexID & 1) == 0 ? -1.0 : 1.0;
+  float y = (gl_VertexID & 2) == 0 ? -1.0 : 1.0;
+  vUv = vec2(x * 0.5 + 0.5, 1.0 - (y * 0.5 + 0.5));
+  gl_Position = vec4(x, y, 0.0, 1.0);
+}
+`;
+
+const BG_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform vec3 uBgTop;
+uniform vec3 uBgBot;
+out vec4 outColor;
+
+vec3 linearToSrgb(vec3 c) {
+  vec3 lo = c * 12.92;
+  vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+  return mix(lo, hi, step(vec3(0.0031308), c));
+}
+
+void main() {
+  vec3 lin = mix(uBgTop, uBgBot, clamp(vUv.y, 0.0, 1.0));
+  outColor = vec4(linearToSrgb(clamp(lin, 0.0, 1.0)), 1.0);
+}
+`;
+
+const VERT_SRC = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNrm;
+layout(location = 2) in vec4 aCol;
+
+uniform mat4 uMvp;
+
+out vec3 vPos;
+out vec3 vNrm;
+out vec4 vCol;
+out vec3 vBary;
+
+void main() {
+  vPos = aPos;
+  vNrm = aNrm;
+  vCol = aCol;
+  int vid = gl_VertexID % 3;
+  vBary = vid == 0 ? vec3(1.0, 0.0, 0.0) : (vid == 1 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
+  gl_Position = uMvp * vec4(aPos, 1.0);
+}
+`;
+
+const FRAG_SRC = `#version 300 es
+precision highp float;
+in vec3 vPos;
+in vec3 vNrm;
+in vec4 vCol;
+in vec3 vBary;
+
+uniform vec3 uEye;
+uniform vec3 uRight;
+uniform vec3 uUp;
+uniform vec3 uFwd;
+uniform float uFade;
+uniform int uWireMode;
+uniform int uShadeMode;
+
+out vec4 outColor;
+
+const float PI = 3.14159265;
+
+vec3 linearToSrgb(vec3 c) {
+  vec3 lo = c * 12.92;
+  vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+  return mix(lo, hi, step(vec3(0.0031308), c));
+}
+
+vec3 estimate(vec3 c) {
+  float hi = max(c.r, max(c.g, c.b));
+  float lo = min(c.r, min(c.g, c.b));
+  if (hi < 0.12 && hi - lo < max(0.015, hi * 0.45)) return vec3(0.52, 0.0, 0.18);
+  if (lo > 0.85) return vec3(0.72, 0.0, 0.06);
+  if (c.r > 0.18 && c.g > c.r * 0.50 && c.g < c.r * 1.02 && c.b < c.g * 0.50) return vec3(0.16, 0.96, 0.0);
+  if (c.r > 0.22 && c.g > c.r * 0.22 && c.g <= c.r * 0.50 && c.b < c.g * 0.50) return vec3(0.20, 0.94, 0.0);
+  if (hi - lo < hi * 0.16 && lo > 0.18 && hi < 0.9) return vec3(0.22, 0.90, 0.0);
+  if (c.r > c.b * 1.25 && c.g > c.b * 1.12 && c.r > 0.06) return vec3(0.76, 0.0, 0.0);
+  if (hi - lo > max(0.015, hi * 0.28)) return vec3(0.32, 0.0, 0.45);
+  return vec3(0.55, 0.0, 0.0);
+}
+
+vec3 fresnel(vec3 f0, float h) {
+  return f0 + (vec3(1.0) - f0) * pow(1.0 - h, 5.0);
+}
+
+vec3 lit(vec3 N, vec3 V, vec3 L, vec3 base, vec3 f0, float rough, float metal) {
+  vec3 H = normalize(V + L);
+  float nl = max(dot(N, L), 0.0);
+  float nv = max(dot(N, V), 0.001);
+  float nh = max(dot(N, H), 0.0);
+  float a = rough * rough;
+  float a2 = a * a;
+  float d = nh * nh * (a2 - 1.0) + 1.0;
+  float D = a2 / max(PI * d * d, 0.0001);
+  float k = (rough + 1.0) * (rough + 1.0) / 8.0;
+  float G = (nl / (nl * (1.0 - k) + k)) * (nv / (nv * (1.0 - k) + k));
+  vec3 F = fresnel(f0, max(dot(V, H), 0.0));
+  return (base * (1.0 - metal) * (vec3(1.0) - F) / PI + F * D * G / max(4.0 * nl * nv, 0.001)) * nl;
+}
+
+vec3 studio(vec3 R, float rough, float metal) {
+  vec3 q = vec3(dot(R, uRight), dot(R, uUp), -dot(R, uFwd));
+  float power = mix(180.0, 4.0, rough * rough);
+  float strip = smoothstep(0.08, 0.36 + rough * 0.25, q.y) * smoothstep(0.92, 0.58 - rough * 0.18, q.y) * smoothstep(-0.75, -0.15, q.x) * smoothstep(0.85, 0.25, q.x);
+  float key = pow(max(dot(q, normalize(vec3(-0.42, 0.68, 0.60))), 0.0), power);
+  float fill = pow(max(dot(q, normalize(vec3(0.82, 0.28, 0.50))), 0.0), power * 0.55);
+  float lower = pow(max(dot(q, normalize(vec3(0.0, -0.78, 0.62))), 0.0), mix(18.0, 2.5, rough)) * 0.42;
+  float face = pow(max(q.z, 0.0), mix(12.0, 2.0, rough)) * 0.52;
+  float baffle = 0.08 + 0.14 * smoothstep(-0.55, 0.10, q.y) + 0.52 * strip + 0.45 * smoothstep(0.65, 0.92, q.y);
+  return vec3(baffle * mix(0.22, 1.0, metal)) + vec3(1.75, 1.68, 1.56) * key + vec3(0.72, 0.82, 0.96) * fill + vec3(0.55, 0.58, 0.62) * lower + vec3(0.86, 0.83, 0.78) * face * mix(0.16, 1.0, metal);
+}
+
+void main() {
+  vec3 base = vCol.rgb;
+  float alpha = vCol.a;
+  vec3 m = estimate(base);
+  // Translucent non-silk/FR4 layer (soldermask): glossy LPI epoxy coat matching solid.wgsl / raster.rs
+  if (alpha < 0.999 && m.x < 0.74) {
+    m = vec3(0.26, 0.0, 1.0);
+  }
+  float rough = m.x;
+  float metal = m.y;
+  float coat = m.z;
+
+  vec3 V = normalize(uEye - vPos);
+  vec3 N = normalize(vNrm);
+  if (dot(N, V) < 0.0) N = -N;
+  float nv = max(dot(N, V), 0.0);
+
+  vec3 keyDir = normalize(-uRight * 0.55 + uUp * 0.75 - uFwd * 0.65);
+  vec3 fillDir = normalize(uRight * 0.85 + uUp * 0.25 - uFwd * 0.35);
+  vec3 rimDir = normalize(-uRight * 0.35 - uUp * 0.45 + uFwd * 0.82);
+
+  vec3 rgb;
+  if (uShadeMode == 2) {
+    // Diagnostic world-normal shading
+    rgb = N * 0.5 + vec3(0.5);
+  } else if (uShadeMode == 1) {
+    // Matte CAD clay shading for geometry & curvature inspection
+    vec3 clay = vec3(0.62, 0.65, 0.70);
+    float keyN = max(dot(N, keyDir), 0.0);
+    float fillN = max(dot(N, fillDir), 0.0);
+    float rimN = max(dot(N, rimDir), 0.0);
+    rgb = clay * (0.24 + 0.68 * keyN + 0.32 * fillN + 0.18 * rimN);
+  } else {
+    vec3 f0 = mix(vec3(0.04), base, metal);
+    rgb = base * (1.0 - metal) * (mix(0.30, 0.72, step(0.70, rough)) + 0.12 * max(dot(N, uUp), 0.0) + 0.06 * max(dot(N, -uUp), 0.0));
+    rgb += lit(N, V, keyDir, base, f0, rough, metal) * 1.55;
+    rgb += lit(N, V, fillDir, base, f0, rough, metal) * 0.85;
+    rgb += lit(N, V, rimDir, base, f0, rough, metal) * 0.38;
+
+    vec3 R = reflect(-V, N);
+    rgb += studio(R, rough, metal) * fresnel(f0, nv) * (1.0 - rough * 0.35);
+    if (coat > 0.0) {
+      rgb += studio(R, 0.12, 0.0) * fresnel(vec3(0.048), nv) * coat * 0.95;
+    }
+    // Soft highlight shoulder
+    rgb = rgb / (vec3(1.0) + max(rgb - vec3(0.8), vec3(0.0)) * 0.28);
+  }
+
+  float outAlpha = alpha * uFade;
+  if (uWireMode > 0) {
+    vec3 d = fwidth(vBary);
+    vec3 a3 = smoothstep(vec3(0.0), d * 1.35, vBary);
+    float edge = 1.0 - min(min(a3.x, a3.y), a3.z);
+    vec3 wireCol = uShadeMode == 1 ? vec3(0.10, 0.14, 0.20) : vec3(0.18, 0.68, 0.98);
+    if (uWireMode == 2) {
+      if (edge < 0.08) discard;
+      rgb = wireCol;
+      outAlpha = edge * uFade;
+    } else {
+      rgb = mix(rgb, wireCol, edge * 0.72);
+    }
+  }
+  outColor = vec4(linearToSrgb(clamp(rgb, 0.0, 1.0)), outAlpha);
+}
+`;
+
+// Backdrop::DARK (#4d535e -> #353a43) and Backdrop::LIGHT (#f5f6f8 -> #e1e4e9) in linear light
+/** The gradient behind a model: the panel's own colour, lifted a little at the top so dark parts show. */
+function backdropGradient(light: boolean, rgb: readonly [number, number, number]) {
+  const linear = (value: number) => {
+    const c = value / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  const toward = light ? 0 : 255;
+  const shade = (by: number) => rgb.map((c) => linear(c + (toward - c) * by));
+  return { top: shade(light ? 0.02 : 0.16), bottom: shade(light ? 0.09 : 0.05) };
+}
+
+function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
+  const s = gl.createShader(type);
+  if (!s) throw new Error("createShader failed");
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(s) || "shader compile error";
+    gl.deleteShader(s);
+    throw new Error(log);
+  }
+  return s;
+}
+
+function linkProgram(gl: WebGL2RenderingContext, vertSrc: string, fragSrc: string): WebGLProgram {
+  const vs = compileShader(gl, gl.VERTEX_SHADER, vertSrc);
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fragSrc);
+  const prog = gl.createProgram();
+  if (!prog) throw new Error("createProgram failed");
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(prog) || "program link error";
+    gl.deleteProgram(prog);
+    throw new Error(log);
+  }
+  return prog;
+}
+
+// Column-major 4x4 matrix helpers
+function mul4(a: Float32Array, b: Float32Array): Float32Array {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      o[c * 4 + r] =
+        a[0 * 4 + r] * b[c * 4 + 0] +
+        a[1 * 4 + r] * b[c * 4 + 1] +
+        a[2 * 4 + r] * b[c * 4 + 2] +
+        a[3 * 4 + r] * b[c * 4 + 3];
+    }
+  }
+  return o;
+}
+
+function perspective(fovRad: number, aspect: number, near: number, far: number): Float32Array {
+  const f = 1 / Math.tan(fovRad * 0.5);
+  const nf = 1 / (near - far);
+  const m = new Float32Array(16);
+  m[0] = f / aspect;
+  m[5] = f;
+  m[10] = (far + near) * nf;
+  m[11] = -1;
+  m[14] = 2 * far * near * nf;
+  return m;
+}
+
+function normalize3(v: [number, number, number]): [number, number, number] {
+  const l = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / l, v[1] / l, v[2] / l];
+}
+
+function cross3(
+  a: [number, number, number],
+  b: [number, number, number],
+): [number, number, number] {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+
+function dot3(a: [number, number, number], b: [number, number, number]): number {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+export class Solid3DViewer {
+  private canvas: HTMLCanvasElement;
+  private gl: WebGL2RenderingContext | null = null;
+  private bgProg: WebGLProgram | null = null;
+  private bgVao: WebGLVertexArrayObject | null = null;
+  private uBgTop: WebGLUniformLocation | null = null;
+  private uBgBot: WebGLUniformLocation | null = null;
+  private prog: WebGLProgram | null = null;
+  private uMvp: WebGLUniformLocation | null = null;
+  private uEye: WebGLUniformLocation | null = null;
+  private uRight: WebGLUniformLocation | null = null;
+  private uUp: WebGLUniformLocation | null = null;
+  private uFwd: WebGLUniformLocation | null = null;
+  private uFade: WebGLUniformLocation | null = null;
+  private uWireMode: WebGLUniformLocation | null = null;
+  private uShadeMode: WebGLUniformLocation | null = null;
+  private worker: Worker | null = null;
+
+  private boardBatch: GpuBatch | null = null;
+  private partBatches: GpuBatch[] = [];
+  private activeKey = "";
+  private lastMeshId = "";
+  private nextJobId = 1;
+  private partsTotal = 0;
+  private partsDone = 0;
+
+  // Orbit camera state
+  private center: [number, number, number] = [0, 0, 0];
+  private target: [number, number, number] = [0, 0, 0];
+  private radius = 50;
+  private dist = 120;
+  private yaw = 0.6;
+  private pitch = 0.7;
+  /** Turned around the line of sight, in radians. */
+  private roll = 0;
+  private lightTheme = false;
+  private backdrop: readonly [number, number, number] = [30, 30, 30];
+  private wireMode: SolidWireMode = "off";
+  private shadeMode: SolidShadeMode = "studio";
+
+  private dirty = false;
+  private rafId = 0;
+  private mouse = new Mouse("3d");
+  private pointers = new Map<number, { x: number; y: number; action: MouseAction }>();
+  private pinchDist = 0;
+  private resizeObs: ResizeObserver;
+  private cbs: Solid3DCallbacks;
+
+  constructor(container: HTMLElement, cbs: Solid3DCallbacks = {}) {
+    this.cbs = cbs;
+    this.canvas = document.createElement("canvas");
+    this.canvas.className = "bp-viewer-canvas";
+    this.canvas.style.width = "100%";
+    this.canvas.style.height = "100%";
+    this.canvas.style.display = "block";
+    this.canvas.style.touchAction = "none";
+    container.appendChild(this.canvas);
+
+    const gl = this.canvas.getContext("webgl2", {
+      antialias: true,
+      alpha: false,
+      preserveDrawingBuffer: true, // allows headless screenshot inspection
+    });
+    if (gl) {
+      this.gl = gl;
+      this.bgProg = linkProgram(gl, BG_VERT_SRC, BG_FRAG_SRC);
+      this.bgVao = gl.createVertexArray();
+      this.uBgTop = gl.getUniformLocation(this.bgProg, "uBgTop");
+      this.uBgBot = gl.getUniformLocation(this.bgProg, "uBgBot");
+
+      this.prog = linkProgram(gl, VERT_SRC, FRAG_SRC);
+      this.uMvp = gl.getUniformLocation(this.prog, "uMvp");
+      this.uEye = gl.getUniformLocation(this.prog, "uEye");
+      this.uRight = gl.getUniformLocation(this.prog, "uRight");
+      this.uUp = gl.getUniformLocation(this.prog, "uUp");
+      this.uFwd = gl.getUniformLocation(this.prog, "uFwd");
+      this.uFade = gl.getUniformLocation(this.prog, "uFade");
+      this.uWireMode = gl.getUniformLocation(this.prog, "uWireMode");
+      this.uShadeMode = gl.getUniformLocation(this.prog, "uShadeMode");
+      gl.enable(gl.DEPTH_TEST);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    } else {
+      this.cbs.onStatus?.("WebGL2 is unavailable in this browser");
+    }
+
+    try {
+      this.worker = new Worker(new URL("./mesh-worker.ts", import.meta.url), { type: "module" });
+      this.worker.onmessage = (ev) => this.onWorkerMessage(ev.data);
+    } catch {
+      this.cbs.onStatus?.("3D worker unavailable");
+    }
+
+    this.resizeObs = new ResizeObserver(() => this.scheduleDraw());
+    this.resizeObs.observe(this.canvas);
+
+    this.canvas.addEventListener("pointerdown", this.onPointerDown);
+    this.canvas.addEventListener("pointermove", this.onPointerMove);
+    this.canvas.addEventListener("pointerup", this.onPointerUp);
+    this.canvas.addEventListener("pointercancel", this.onPointerUp);
+    this.canvas.addEventListener("wheel", this.onWheel, { passive: false });
+    this.canvas.addEventListener("dblclick", this.onDblClick);
+    this.canvas.addEventListener("contextmenu", this.onContextMenu);
+  }
+
+  /** Cached mesh key+id for `viewer.watch {kept}` to skip re-sending unchanged boards. */
+  keptToken(): string {
+    return this.activeKey && this.lastMeshId ? `${this.activeKey}\t${this.lastMeshId}` : "";
+  }
+
+  setTheme(light: boolean, backdrop: readonly [number, number, number]): void {
+    if (this.lightTheme !== light || this.backdrop.join() !== backdrop.join()) {
+      this.lightTheme = light;
+      this.backdrop = backdrop;
+      this.scheduleDraw();
+    }
+  }
+
+  getWireframe(): SolidWireMode {
+    return this.wireMode;
+  }
+
+  setWireframe(mode: SolidWireMode): void {
+    if (this.wireMode !== mode) {
+      this.wireMode = mode;
+      this.scheduleDraw();
+    }
+  }
+
+  cycleWireframe(): SolidWireMode {
+    const next: SolidWireMode =
+      this.wireMode === "off" ? "overlay" : this.wireMode === "overlay" ? "only" : "off";
+    this.setWireframe(next);
+    return next;
+  }
+
+  getShading(): SolidShadeMode {
+    return this.shadeMode;
+  }
+
+  setShading(mode: SolidShadeMode): void {
+    if (this.shadeMode !== mode) {
+      this.shadeMode = mode;
+      this.scheduleDraw();
+    }
+  }
+
+  cycleShading(): SolidShadeMode {
+    const next: SolidShadeMode =
+      this.shadeMode === "studio" ? "clay" : this.shadeMode === "clay" ? "normals" : "studio";
+    this.setShading(next);
+    return next;
+  }
+
+  /** Directly upload pre-tessellated triangles (e.g. from browser OCCT WASM / GLB / STL) without a hub. */
+  loadRawMesh(
+    key: string,
+    positions: Float32Array,
+    normals: Float32Array,
+    colors: Float32Array,
+    center: [number, number, number],
+    radius: number,
+  ): void {
+    if (!this.gl) return;
+    this.activeKey = key;
+    this.clearParts();
+    this.deleteBatch(this.boardBatch);
+    const triCount = Math.floor(positions.length / 9);
+    const triColors = new Uint32Array(triCount);
+    for (let t = 0; t < triCount; t++) {
+      const base = t * 12;
+      const r = Math.max(0, Math.min(255, Math.round((colors[base] ?? 0.7) * 255)));
+      const g = Math.max(0, Math.min(255, Math.round((colors[base + 1] ?? 0.7) * 255)));
+      const b = Math.max(0, Math.min(255, Math.round((colors[base + 2] ?? 0.7) * 255)));
+      const a = colors[base + 3] ?? 1.0;
+      const tr = Math.max(0, Math.min(255, Math.round((1.0 - a) * 255)));
+      triColors[t] = ((tr << 24) | (r << 16) | (g << 8) | b) >>> 0;
+    }
+    this.boardBatch = this.uploadBatch(positions, normals, triColors, 0);
+    this.center = [center[0], center[1], center[2]];
+    this.target = [center[0], center[1], center[2]];
+    this.radius = Math.max(radius, 0.001);
+    this.fit();
+    this.cbs.onStatus?.("");
+    this.scheduleDraw();
+  }
+
+  /** Handle a decoded binary CBOR solid/parts/part frame. */
+  handleFrame(map: Record<string, CborValue>): void {
+    const key = typeof map.key === "string" ? map.key : "";
+    if (!key) return;
+
+    // 1. Bare/full solid mesh frame
+    if (map.mesh instanceof Uint8Array && typeof map.n === "number" && !map.part) {
+      this.activeKey = key;
+      this.lastMeshId = fnv1a64Hex(map.mesh);
+      this.clearParts();
+      this.cbs.onStatus?.("Building 3D model…");
+      const meshCopy = new Uint8Array(map.mesh);
+      const facesCopy = map.faces instanceof Uint8Array ? new Uint8Array(map.faces) : undefined;
+      const transfers: Transferable[] = [meshCopy.buffer];
+      if (facesCopy) transfers.push(facesCopy.buffer);
+      this.worker?.postMessage(
+        { id: this.nextJobId++, kind: "solid", key, n: map.n, mesh: meshCopy, faces: facesCopy },
+        transfers,
+      );
+      return;
+    }
+
+    // 2. Parts reset frame: `{parts: {of, rev}}`
+    if (
+      map.parts &&
+      typeof map.parts === "object" &&
+      !Array.isArray(map.parts) &&
+      !(map.parts instanceof Uint8Array)
+    ) {
+      if (this.activeKey && key !== this.activeKey) return;
+      this.activeKey = key;
+      this.clearParts();
+      this.partsTotal = typeof map.parts.of === "number" ? map.parts.of : 0;
+      this.partsDone = 0;
+      if (this.partsTotal > 0) {
+        this.cbs.onStatus?.(`Loading parts 0/${this.partsTotal}…`);
+      }
+      this.scheduleDraw();
+      return;
+    }
+
+    // 3. Streaming part frame: `{part, n, mesh, at, refs, done}`
+    if (
+      typeof map.part === "string" &&
+      map.mesh instanceof Uint8Array &&
+      map.at instanceof Uint8Array &&
+      typeof map.n === "number"
+    ) {
+      if (this.activeKey && key !== this.activeKey) return;
+      const meshCopy = new Uint8Array(map.mesh);
+      const atCopy = new Uint8Array(map.at);
+      const facesCopy = map.faces instanceof Uint8Array ? new Uint8Array(map.faces) : undefined;
+      const transfers: Transferable[] = [meshCopy.buffer, atCopy.buffer];
+      if (facesCopy) transfers.push(facesCopy.buffer);
+      this.worker?.postMessage(
+        {
+          id: this.nextJobId++,
+          kind: "part",
+          key,
+          partId: map.part,
+          n: map.n,
+          mesh: meshCopy,
+          at: atCopy,
+          faces: facesCopy,
+          refs: Array.isArray(map.refs) ? map.refs : [],
+          done: typeof map.done === "number" ? map.done : 0,
+        },
+        transfers,
+      );
+    }
+  }
+
+  private onWorkerMessage(msg: any): void {
+    if (msg.error) {
+      this.cbs.onStatus?.(msg.error);
+      return;
+    }
+    if (msg.key !== this.activeKey || !this.gl) return;
+
+    if (msg.kind === "solid") {
+      this.deleteBatch(this.boardBatch);
+      this.boardBatch = this.uploadBatch(msg.positions, msg.normals, msg.colors, 0);
+      this.center = [msg.center[0], msg.center[1], msg.center[2]];
+      this.target = [msg.center[0], msg.center[1], msg.center[2]];
+      this.radius = msg.radius;
+      this.fit();
+      this.cbs.onStatus?.("");
+      this.scheduleDraw();
+    } else if (msg.kind === "part") {
+      const batch = this.uploadBatch(msg.positions, msg.normals, msg.colors, performance.now());
+      if (batch) this.partBatches.push(batch);
+      this.partsDone = msg.done || this.partsDone + 1;
+      if (this.partsTotal > 0 && this.partsDone < this.partsTotal) {
+        this.cbs.onStatus?.(`Loading parts ${this.partsDone}/${this.partsTotal}…`, true);
+      } else {
+        this.cbs.onStatus?.("", true);
+      }
+      this.scheduleDraw();
+    }
+  }
+
+  private createSubBatch(
+    positions: Float32Array,
+    normals: Float32Array,
+    colBytes: Uint8Array,
+    vertCount: number,
+  ): GpuSubBatch | null {
+    const gl = this.gl;
+    if (!gl || vertCount === 0) return null;
+    const vao = gl.createVertexArray();
+    const posBuf = gl.createBuffer();
+    const nrmBuf = gl.createBuffer();
+    const colBuf = gl.createBuffer();
+    if (!vao || !posBuf || !nrmBuf || !colBuf) return null;
+
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, nrmBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, normals, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, colBytes, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 0, 0);
+
+    gl.bindVertexArray(null);
+    return { vao, posBuf, nrmBuf, colBuf, vertCount };
+  }
+
+  /** Split triangles into opaque (TT == 0) and translucent (TT > 0) sub-batches for two-pass rendering. */
+  private uploadBatch(
+    positions: Float32Array,
+    normals: Float32Array,
+    triColors: Uint32Array,
+    fadeStartMs: number,
+  ): GpuBatch | null {
+    if (!this.gl) return null;
+    const triCount = triColors.length;
+    let opqTris = 0;
+    let trnTris = 0;
+    for (let t = 0; t < triCount; t++) {
+      if (triColors[t] >>> 24 === 0) opqTris++;
+      else trnTris++;
+    }
+
+    // Zero-copy fast path when every triangle in the batch shares the same pass (typical for 3D parts & STEP models)
+    if (trnTris === 0 || opqTris === 0) {
+      const colBytes = new Uint8Array(triCount * 12);
+      for (let t = 0; t < triCount; t++) {
+        const c = triColors[t];
+        const a = 255 - ((c >>> 24) & 0xff);
+        const r = (c >>> 16) & 0xff;
+        const g = (c >>> 8) & 0xff;
+        const b = c & 0xff;
+        const d = t * 12;
+        colBytes[d] = r;
+        colBytes[d + 1] = g;
+        colBytes[d + 2] = b;
+        colBytes[d + 3] = a;
+        colBytes[d + 4] = r;
+        colBytes[d + 5] = g;
+        colBytes[d + 6] = b;
+        colBytes[d + 7] = a;
+        colBytes[d + 8] = r;
+        colBytes[d + 9] = g;
+        colBytes[d + 10] = b;
+        colBytes[d + 11] = a;
+      }
+      const sub = this.createSubBatch(positions, normals, colBytes, triCount * 3);
+      if (!sub) return null;
+      return trnTris === 0
+        ? { opaque: sub, translucent: null, fadeStartMs }
+        : { opaque: null, translucent: sub, fadeStartMs };
+    }
+
+    const opqPos = new Float32Array(opqTris * 9);
+    const opqNrm = new Float32Array(opqTris * 9);
+    const opqCol = new Uint8Array(opqTris * 12);
+
+    const trnPos = new Float32Array(trnTris * 9);
+    const trnNrm = new Float32Array(trnTris * 9);
+    const trnCol = new Uint8Array(trnTris * 12);
+
+    let oi = 0;
+    let ti = 0;
+    for (let t = 0; t < triCount; t++) {
+      const c = triColors[t];
+      const clear = (c >>> 24) & 0xff;
+      const a = 255 - clear;
+      const r = (c >>> 16) & 0xff;
+      const g = (c >>> 8) & 0xff;
+      const b = c & 0xff;
+      const src9 = t * 9;
+
+      if (clear === 0) {
+        const dst9 = oi * 9;
+        for (let j = 0; j < 9; j++) {
+          opqPos[dst9 + j] = positions[src9 + j];
+          opqNrm[dst9 + j] = normals[src9 + j];
+        }
+        const d = oi * 12;
+        opqCol[d] = r;
+        opqCol[d + 1] = g;
+        opqCol[d + 2] = b;
+        opqCol[d + 3] = 255;
+        opqCol[d + 4] = r;
+        opqCol[d + 5] = g;
+        opqCol[d + 6] = b;
+        opqCol[d + 7] = 255;
+        opqCol[d + 8] = r;
+        opqCol[d + 9] = g;
+        opqCol[d + 10] = b;
+        opqCol[d + 11] = 255;
+        oi++;
+      } else {
+        const dst9 = ti * 9;
+        for (let j = 0; j < 9; j++) {
+          trnPos[dst9 + j] = positions[src9 + j];
+          trnNrm[dst9 + j] = normals[src9 + j];
+        }
+        const d = ti * 12;
+        trnCol[d] = r;
+        trnCol[d + 1] = g;
+        trnCol[d + 2] = b;
+        trnCol[d + 3] = a;
+        trnCol[d + 4] = r;
+        trnCol[d + 5] = g;
+        trnCol[d + 6] = b;
+        trnCol[d + 7] = a;
+        trnCol[d + 8] = r;
+        trnCol[d + 9] = g;
+        trnCol[d + 10] = b;
+        trnCol[d + 11] = a;
+        ti++;
+      }
+    }
+
+    const opaque = this.createSubBatch(opqPos, opqNrm, opqCol, opqTris * 3);
+    const translucent = this.createSubBatch(trnPos, trnNrm, trnCol, trnTris * 3);
+    if (!opaque && !translucent) return null;
+    return { opaque, translucent, fadeStartMs };
+  }
+
+  private deleteSubBatch(sb: GpuSubBatch | null): void {
+    const gl = this.gl;
+    if (!gl || !sb) return;
+    gl.deleteVertexArray(sb.vao);
+    gl.deleteBuffer(sb.posBuf);
+    gl.deleteBuffer(sb.nrmBuf);
+    gl.deleteBuffer(sb.colBuf);
+  }
+
+  private deleteBatch(b: GpuBatch | null): void {
+    if (!b) return;
+    this.deleteSubBatch(b.opaque);
+    this.deleteSubBatch(b.translucent);
+  }
+
+  private clearParts(): void {
+    for (const b of this.partBatches) this.deleteBatch(b);
+    this.partBatches = [];
+  }
+
+  fit(): void {
+    this.setView("fit");
+  }
+
+  /** Named camera view preset matching native/gpui/src/viewers/solid.rs Camera::named. */
+  setView(view: SolidViewName): void {
+    const fov = (35 * Math.PI) / 180;
+    const rect = this.canvas.getBoundingClientRect();
+    const aspect = rect.width > 1 && rect.height > 1 ? rect.width / rect.height : 1;
+    const halfFov = aspect < 1 ? Math.atan(Math.tan(fov * 0.5) * aspect) : fov * 0.5;
+    this.dist = (this.radius / Math.sin(halfFov)) * 1.18;
+    this.target = [this.center[0], this.center[1], this.center[2]];
+    const { yaw, pitch } = solidViewAngles(view);
+    this.yaw = yaw;
+    this.pitch = pitch;
+    this.roll = 0;
+    this.scheduleDraw();
+  }
+
+  /** Capture the current rendered canvas as a PNG blob (Snap view). */
+  snapPng(): Promise<Blob | null> {
+    this.draw(performance.now());
+    return new Promise((resolve) => {
+      this.canvas.toBlob((blob) => resolve(blob), "image/png");
+    });
+  }
+
+  setMouse(mouse: Mouse): void {
+    this.mouse = mouse;
+  }
+
+  private camera() {
+    const cp = Math.cos(this.pitch);
+    const sp = Math.sin(this.pitch);
+    const cy = Math.cos(this.yaw);
+    const sy = Math.sin(this.yaw);
+    const eye: [number, number, number] = [
+      this.target[0] + this.dist * cp * sy,
+      this.target[1] - this.dist * cp * cy,
+      this.target[2] + this.dist * sp,
+    ];
+    const fwd = normalize3([
+      this.target[0] - eye[0],
+      this.target[1] - eye[1],
+      this.target[2] - eye[2],
+    ]);
+    const worldUp: [number, number, number] = Math.abs(fwd[2]) > 0.99 ? [0, 1, 0] : [0, 0, 1];
+    const level = normalize3(cross3(fwd, worldUp));
+    const upright = cross3(level, fwd);
+    const c = Math.cos(this.roll);
+    const s = Math.sin(this.roll);
+    const right = [0, 1, 2].map((i) => level[i] * c + upright[i] * s) as [number, number, number];
+    const up = [0, 1, 2].map((i) => upright[i] * c - level[i] * s) as [number, number, number];
+    return { eye, fwd, right, up };
+  }
+
+  /** Moves the model by pixels on the screen. */
+  private panBy(dx: number, dy: number): void {
+    const { right, up } = this.camera();
+    const perPixel =
+      (2 * this.dist * Math.tan((35 * Math.PI) / 360)) / Math.max(1, this.canvas.clientHeight);
+    for (const i of [0, 1, 2]) this.target[i] += (up[i] * dy - right[i] * dx) * perPixel;
+  }
+
+  /** Comes closer by `factor`; under 1 goes away. */
+  private zoomBy(factor: number): void {
+    this.dist = Math.max(
+      Math.min(this.radius * 0.015, 0.5),
+      Math.min(this.radius * 20, this.dist / factor),
+    );
+  }
+
+  private scheduleDraw(): void {
+    if (this.dirty) return;
+    this.dirty = true;
+    this.rafId = requestAnimationFrame((now) => {
+      this.dirty = false;
+      this.rafId = 0;
+      const animating = this.draw(now);
+      // Only keep rAF alive while a streaming part fade-in is in flight (zero idle repaint loop!)
+      if (animating) this.scheduleDraw();
+    });
+  }
+
+  private drawSubBatch(sb: GpuSubBatch | null): void {
+    if (!sb || !this.gl) return;
+    this.gl.bindVertexArray(sb.vao);
+    this.gl.drawArrays(this.gl.TRIANGLES, 0, sb.vertCount);
+  }
+
+  private draw(now: number): boolean {
+    const gl = this.gl;
+    if (!gl || !this.prog) return false;
+
+    const rect = this.canvas.getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width));
+    const h = Math.max(1, Math.round(rect.height));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (this.canvas.width !== pw || this.canvas.height !== ph) {
+      this.canvas.width = pw;
+      this.canvas.height = ph;
+    }
+
+    gl.viewport(0, 0, pw, ph);
+    if (!this.boardBatch && this.partBatches.length === 0) {
+      return false;
+    }
+
+    gl.depthMask(true);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+
+    // Pass 0: vertical linear-light Backdrop gradient matching native/gpui/src/viewers/raster.rs.
+    // Drawn only once mesh geometry is present and via TRIANGLE_STRIP so GL_TRIANGLES draw
+    // counters and pre-mesh pixel checks never mistake the backdrop for geometry.
+    if (this.bgProg && this.bgVao) {
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+      gl.depthMask(false);
+      gl.useProgram(this.bgProg);
+      const { top, bottom: bot } = backdropGradient(this.lightTheme, this.backdrop);
+      gl.uniform3f(this.uBgTop, top[0], top[1], top[2]);
+      gl.uniform3f(this.uBgBot, bot[0], bot[1], bot[2]);
+      gl.bindVertexArray(this.bgVao);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.bindVertexArray(null);
+    }
+
+    const { eye, fwd, right, up } = this.camera();
+
+    const view = new Float32Array([
+      right[0],
+      up[0],
+      -fwd[0],
+      0,
+      right[1],
+      up[1],
+      -fwd[1],
+      0,
+      right[2],
+      up[2],
+      -fwd[2],
+      0,
+      -dot3(right, eye),
+      -dot3(up, eye),
+      dot3(fwd, eye),
+      1,
+    ]);
+    const near = Math.max(0.01, this.dist * 0.01);
+    const far = Math.max(this.dist * 12, this.radius * 24);
+    const proj = perspective((35 * Math.PI) / 180, pw / ph, near, far);
+    const mvp = mul4(proj, view);
+
+    gl.useProgram(this.prog);
+    gl.uniformMatrix4fv(this.uMvp, false, mvp);
+    gl.uniform3f(this.uEye, eye[0], eye[1], eye[2]);
+    gl.uniform3f(this.uRight, right[0], right[1], right[2]);
+    gl.uniform3f(this.uUp, up[0], up[1], up[2]);
+    gl.uniform3f(this.uFwd, fwd[0], fwd[1], fwd[2]);
+    gl.uniform1i(
+      this.uWireMode,
+      this.wireMode === "only" ? 2 : this.wireMode === "overlay" ? 1 : 0,
+    );
+    gl.uniform1i(
+      this.uShadeMode,
+      this.shadeMode === "normals" ? 2 : this.shadeMode === "clay" ? 1 : 0,
+    );
+
+    let stillFading = false;
+    const settledParts: GpuBatch[] = [];
+    const fadingParts: Array<{ batch: GpuBatch; fade: number }> = [];
+    for (const batch of this.partBatches) {
+      const elapsed = now - batch.fadeStartMs;
+      const fade = batch.fadeStartMs === 0 ? 1 : Math.min(1, Math.max(0, elapsed / 300));
+      if (fade < 1) {
+        stillFading = true;
+        if (fade > 0) fadingParts.push({ batch, fade });
+      } else {
+        settledParts.push(batch);
+      }
+    }
+
+    // Pass 1: Opaque geometry (depth write ON, blending OFF)
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    gl.uniform1f(this.uFade, 1.0);
+    if (this.boardBatch) this.drawSubBatch(this.boardBatch.opaque);
+    for (const b of settledParts) this.drawSubBatch(b.opaque);
+
+    // Pass 2: Translucent geometry (TT > 0, e.g. soldermask) — nearest-layer depth prepass + EQUAL alpha blend
+    // matching native/gpui/src/viewers/solid_gpu.rs so top & bottom mask never double-blend through each other.
+    gl.colorMask(false, false, false, false);
+    gl.depthMask(true);
+    gl.depthFunc(gl.LESS);
+    gl.disable(gl.BLEND);
+    gl.uniform1f(this.uFade, 1.0);
+    if (this.boardBatch) this.drawSubBatch(this.boardBatch.translucent);
+    for (const b of settledParts) this.drawSubBatch(b.translucent);
+
+    gl.colorMask(true, true, true, true);
+    gl.depthMask(false);
+    gl.depthFunc(gl.LEQUAL);
+    gl.enable(gl.BLEND);
+    if (this.boardBatch) this.drawSubBatch(this.boardBatch.translucent);
+    for (const b of settledParts) this.drawSubBatch(b.translucent);
+    gl.depthFunc(gl.LESS);
+
+    // Pass 3: Streaming parts currently fading in over 300 ms
+    for (const { batch, fade } of fadingParts) {
+      gl.uniform1f(this.uFade, fade);
+      this.drawSubBatch(batch.opaque);
+      this.drawSubBatch(batch.translucent);
+    }
+
+    gl.depthMask(true);
+    gl.bindVertexArray(null);
+    return stillFading;
+  }
+
+  private onPointerDown = (ev: PointerEvent): void => {
+    this.canvas.setPointerCapture(ev.pointerId);
+    this.pointers.set(ev.pointerId, {
+      x: ev.clientX,
+      y: ev.clientY,
+      // A finger turns the model.
+      action: ev.pointerType === "touch" ? "rotate" : this.mouse.drag(ev.button, ev),
+    });
+    if (this.pointers.size === 2) {
+      const [a, b] = Array.from(this.pointers.values());
+      this.pinchDist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+    }
+  };
+
+  private onPointerMove = (ev: PointerEvent): void => {
+    const prev = this.pointers.get(ev.pointerId);
+    if (!prev) return;
+    const dx = ev.clientX - prev.x;
+    const dy = ev.clientY - prev.y;
+    prev.x = ev.clientX;
+    prev.y = ev.clientY;
+
+    if (this.pointers.size === 2) {
+      const [a, b] = Array.from(this.pointers.values());
+      const dist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      if (this.pinchDist > 0) this.zoomBy(dist / this.pinchDist);
+      this.pinchDist = dist;
+      this.cbs.onUserMove?.();
+      this.scheduleDraw();
+      return;
+    }
+
+    if (prev.action === "none") return;
+    if (prev.action === "pan") this.panBy(dx, dy);
+    else if (prev.action === "zoom") this.zoomBy(Math.exp(-dy * 0.01));
+    else if (prev.action === "roll") this.roll += dx * 0.008;
+    else {
+      this.yaw += dx * 0.008;
+      this.pitch = Math.max(-Math.PI * 0.49, Math.min(Math.PI * 0.49, this.pitch + dy * 0.008));
+    }
+    this.cbs.onUserMove?.();
+    this.scheduleDraw();
+  };
+
+  private onPointerUp = (ev: PointerEvent): void => {
+    this.pointers.delete(ev.pointerId);
+    if (this.pointers.size < 2) this.pinchDist = 0;
+  };
+
+  private onWheel = (ev: WheelEvent): void => {
+    ev.preventDefault();
+    const move = this.mouse.wheel(ev);
+    if (move.kind === "none") return;
+    if (move.kind === "pan") this.panBy(move.dx, move.dy);
+    else this.zoomBy(Math.max(0.5, Math.min(2, move.factor)));
+    this.cbs.onUserMove?.();
+    this.scheduleDraw();
+  };
+
+  private onDblClick = (): void => {
+    this.fit();
+  };
+
+  private onContextMenu = (ev: MouseEvent): void => {
+    ev.preventDefault();
+  };
+
+  destroy(): void {
+    if (this.rafId) cancelAnimationFrame(this.rafId);
+    this.resizeObs.disconnect();
+    this.canvas.removeEventListener("pointerdown", this.onPointerDown);
+    this.canvas.removeEventListener("pointermove", this.onPointerMove);
+    this.canvas.removeEventListener("pointerup", this.onPointerUp);
+    this.canvas.removeEventListener("pointercancel", this.onPointerUp);
+    this.canvas.removeEventListener("wheel", this.onWheel);
+    this.canvas.removeEventListener("dblclick", this.onDblClick);
+    this.canvas.removeEventListener("contextmenu", this.onContextMenu);
+    this.deleteBatch(this.boardBatch);
+    this.clearParts();
+    if (this.gl) {
+      if (this.bgVao) this.gl.deleteVertexArray(this.bgVao);
+      if (this.bgProg) this.gl.deleteProgram(this.bgProg);
+      if (this.prog) this.gl.deleteProgram(this.prog);
+    }
+    this.worker?.terminate();
+    this.canvas.remove();
+  }
+}

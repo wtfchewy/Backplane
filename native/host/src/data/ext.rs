@@ -333,6 +333,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             Ok(r) }
         "history.list" => history(hub, p).await,
         // setup on a phone (present/onboard.rs): the hub's own step list, `step` held by the app
+        "settings.view" | "settings.act" => settings::call(hub, c, m, p).await,
         "onboard.view" | "onboard.act" => rpc(hub, c, m, p.clone()).await.map(|r| r["result"].clone()),
         "composer.run" => composer_run(hub, c, p).await,
         // the value goes from this frame to the vault and nowhere else: no log, no message, no argv
@@ -410,9 +411,11 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             let mut refs = if mn::has_ref_word(&text) { crate::statehost::with_state_of(hub, |st| mn::refs_plain(st, &text)).unwrap_or_default() } else { vec![] };
             if mn::has_skill_word(&text) { refs.extend(tokio::task::spawn_blocking(move || super::skill_scope_of(&th).map(|sc| mn::skill_refs(&sc, &text)).unwrap_or_default()).await.unwrap_or_default()); }
             Ok(json!({"refs": refs})) }
-        "viewer.files" | "viewer.eda" | "viewer.watch" | "viewer.probe" | "viewer.info" | "viewer.layers" | "viewer.refs" | "viewer.compare" | "viewer.rail" | "viewer.follow" | "viewer.layout" | "viewer.layout.act" | "files.entries" | "mech.list" | "browser" => viewers(hub, c, m, p, is_browser).await?,
+        "viewer.files" | "viewer.eda" | "viewer.watch" | "viewer.probe" | "viewer.info" | "viewer.layers" | "viewer.refs" | "viewer.designs" | "viewer.compare" | "viewer.rail" | "viewer.follow" | "viewer.state" | "viewer.layout" | "viewer.layout.act" | "files.entries" | "mech.list" | "browser" => viewers(hub, c, m, p, is_browser).await?,
         // the side explorer and the editor (files/explore.rs): a file loaded with its hash, the guarded save, trash, duplicate, new file and
         // the other `files.op`s (`files.act {thread, op, path, to?, text?, base?}`), git's badges, and the OS's reveal / open on this machine
+        // Open in KiCad: the drawing on show (`key`, as `viewer.state` says it), in the KiCad of the hub's machine
+        "kicad.open" => rpc(hub, c, m, json!({"thread":s(p, "thread"),"key":s(p, "key")})).await.map(result),
         "files.load" => rpc(hub, c, "files.op", json!({"thread":s(p, "thread"),"op":"load","path":s(p, "path")})).await.map(result),
         "files.act" => { let op = s(p, "op");
             if !matches!(op, "save" | "trash" | "duplicate" | "newfile" | "mkdir" | "rename") { return Some(Err(err("op: save, trash, duplicate, newfile, mkdir or rename"))) }
@@ -511,12 +514,14 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             let card = rpc(hub, c, "fab.look", json!({"project":pr})).await.map(|r| r["result"].clone()).unwrap_or(Value::Null);
             Ok(project_card(&card)) }
         // feature "projecthome": a project's home page for the browser, as the desktop's opens (`project.home` and `fab.look {project}` there): `project.home {project}` →
-        // `{project, root, intent, parts, boards, mech, leadDays, warnings}` (`project_home` below); nothing is priced or bought from it
+        // `{project, root, intent, parts, boards, mech, leadDays, warnings, readme, revision}` (`project_home` below); nothing is priced or bought from it.
+        // With `{op:"intent", text, revision}` the goal and notes are saved first, as the desktop saves them (commands/home.rs), over the revision the page read
         "project.home" => { let pr = s(p, "project"); if pr.is_empty() { return Some(Err(err("project"))) }
+            let root = { let m = hub.model().await; m.projects.get(pr).filter(|x| !x.removed).map(|x| x.root.clone()).unwrap_or_default() };
+            if root.is_empty() && !pr.contains('~') { return Some(Err(err("Choose an existing project."))) }
+            if s(p, "op") == "intent" { if let Err(e) = save_intent(hub, c, pr, &root, p).await { return Some(Err(e)) } }
             // a linked machine's project is read there; this hub's own from its folder, as the desktop's request reads it (commands/mod.rs)
             let snap = if pr.contains('~') { match rpc(hub, c, "project.home", json!({"project":pr})).await { Ok(r) => r["result"].clone(), Err(e) => return Some(Err(e)) } } else {
-                let root = { let m = hub.model().await; m.projects.get(pr).filter(|x| !x.removed).map(|x| x.root.clone()).unwrap_or_default() };
-                if root.is_empty() { return Some(Err(err("Choose an existing project."))) }
                 // the files only: the page draws no git rows, so no `git log` or `gh pr list` runs for it
                 // (a folder that cannot be read answers an empty page, as the desktop's does: the error is inside the snapshot)
                 crate::commands::home::read_plain(&root, &json!({"project":pr})).await };
@@ -578,6 +583,10 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
         // the one-time telemetry notice (settings/telemetry.rs): asked on (re)connect; "shown" once it is drawn, "close", "off"
         "telemetry.notice" => rpc(hub, c, "telemetry.notice", json!({})).await.map(|r| r["result"].clone()),
         "telemetry.notice.act" => rpc(hub, c, "telemetry.notice.act", json!({"token":s(p, "token"),"action":s(p, "action")})).await.map(|_| json!({})),
+        // the one-time notice that the hub no longer pushes on its own, and the project page's Push (settings/autopush.rs)
+        "gitpush.notice" => rpc(hub, c, "gitpush.notice", json!({})).await.map(|r| r["result"].clone()),
+        "gitpush.notice.act" => rpc(hub, c, "gitpush.notice.act", json!({"token":s(p, "token"),"action":s(p, "action")})).await.map(|_| json!({})),
+        "project.push" => rpc(hub, c, "project.push", json!({"project":s(p, "project")})).await.map(|r| r["result"].clone()),
         "bots.list" => Ok(crate::bots::api::directory(hub).await),
         // feature "cats": a bot's cat drawn as the desktop draws it. `cat.rig {look?, name?, color?, mood?}` → `{look, color, parts, presets}`: the rig
         // (Cat.swift / Cat.kt draw it) of a look (a `bots.list` row's) or of the look a name gives (a name being typed), its fur in `color`;
@@ -602,6 +611,13 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             v }),
         "swarm.post" => { if s(p, "text").trim().is_empty() { return Some(Err(err("empty message"))) }
             let mut q = p.clone(); if safe_id(s(p, "clientId")) && !s(p, "clientId").is_empty() { q["msg"] = p["clientId"].clone() } rpc(hub, c, "swarm.post", q).await.map(|_| json!({})) }
+        // New bot and New room (the desktop's forms, present/botforms.rs). The hub checks the name and answers a refusal in words.
+        "bot.create" => { let mut q = json!({}); for k in ["name", "persona", "provider", "color", "look"] { if let Some(v) = p.get(k).filter(|v| !v.is_null()) { q[k] = v.clone() } }
+            if p["uber"] == true { q["uber"] = json!(true) }
+            rpc(hub, c, "bots.create", q).await.map(|r| json!({"bot":r["bot"]})) }
+        "room.create" => { let members: Vec<&str> = p["members"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|m| !m.is_empty()).collect();
+            if members.is_empty() { return Some(Err(err("a room needs a bot"))) }
+            rpc(hub, c, "bots.room", json!({"room":"","name":s(p, "name"),"members":members.join("\n")})).await.map(|_| json!({})) }
         "bot.say" => {
             let (bot, text) = (s(p, "bot"), s(p, "text")); if text.trim().is_empty() { return Some(Err(err("empty message"))) }
             let mut q = json!({"bot":bot,"text":text}); if safe_id(s(p, "clientId")) && !s(p, "clientId").is_empty() { q["msg"] = p["clientId"].clone() }
@@ -662,7 +678,7 @@ async fn thread_act(hub: &Arc<Hub>, c: &mut Conn, p: &Value) -> Result<Value, Va
     if !known_any(hub, &*hub.model().await, th) { return Err(err("unknown thread")) }
     if act == "fork" {
         let source = thread_now(hub, th).await?;
-        let reply = rpc(hub, c, "thread.fork", json!({"thread":th})).await?;
+        let reply = rpc(hub, c, "thread.fork", json!({"thread":th,"newId":s(p, "newId")})).await?;
         let id = reply["thread"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| err("no thread was made"))?;
         if machines::is_far(id) {
             let snap = { let g = hub.model().await; ThreadSnap::capture(hub.store.path(), &g, id) };
@@ -673,6 +689,13 @@ async fn thread_act(hub: &Arc<Hub>, c: &mut Conn, p: &Value) -> Result<Value, Va
     if act == "rename" {
         if s(p, "title").trim().is_empty() { return Err(err("title")) }
         rpc(hub, c, "thread.rename", json!({"thread":th,"title":s(p, "title")})).await?;
+    } else if act == "retitle" {
+        // the hub's title model writes a new one, even over a title the person typed
+        rpc(hub, c, "thread.retitle", json!({"thread":th})).await?;
+    } else if act == "snooze" {
+        // until a time in unix ms; 0 wakes it
+        let until = p["until"].as_u64().ok_or_else(|| err("until"))?;
+        rpc(hub, c, "thread.snooze", json!({"thread":th,"until":until / 1000})).await?;
     } else if act == "reparent" {
         // under another thread of its project; the hub's own check refuses a cycle, another project or a dead parent
         if s(p, "parent").is_empty() { return Err(err("parent")) }
@@ -683,7 +706,7 @@ async fn thread_act(hub: &Arc<Hub>, c: &mut Conn, p: &Value) -> Result<Value, Va
     } else if THREAD_ACTS.contains(&act) {
         rpc(hub, c, &format!("thread.{act}"), json!({"thread":th})).await?;
         if act == "delete" { return Ok(json!({})) }
-    } else { return Err(err("action: pin, unpin, settle, unsettle, archive, unarchive, delete, detach, back, reparent, rename, fork or move_project")) }
+    } else { return Err(err("action: pin, unpin, settle, unsettle, archive, unarchive, delete, detach, back, snooze, reparent, rename, fork or move_project")) }
     thread_now(hub, th).await.map(|t| json!({"thread":t}))
 }
 
@@ -807,7 +830,7 @@ async fn chats(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
 }
 
 async fn mentions(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
-    let q = s(p, "q").trim().to_lowercase(); let kind = s(p, "kind"); let lim = limit_of(p, 12, 50);
+    let q = s(p, "q").trim().to_lowercase(); let kind = s(p, "kind"); let lim = limit_of(p, 12, if kind == "$" { 200 } else { 50 });
     let want = |k: &str| kind.is_empty() || kind == k;
     let mut items: Vec<Value> = vec![];
     // `word` is what the desktop's popup puts in the draft (session/mention.rs): a name's slug, which `/give` and the reference cards read; a thread whose slug is not unique gets its id after it
@@ -964,7 +987,21 @@ pub fn project_card(card: &Value) -> Value {
     let lead = card["lead_days"].as_u64().unwrap_or(0);
     if lead > 0 { out["lead_days"] = json!(lead); }
     if let Some(w) = card["estimate_warnings"].as_str().filter(|w| !w.is_empty()) { out["estimate_warnings"] = json!(w); }
+    if card["unpushed"].is_object() { out["unpushed"] = card["unpushed"].clone(); }
     out
+}
+/// The goal and notes as the person edited them on the project's page: the whole file, over the revision they read (a newer one is refused).
+async fn save_intent(hub: &Arc<Hub>, c: &mut Conn, project: &str, root: &str, p: &Value) -> Result<(), Value> {
+    let edit = |now: &Value| json!({"project":project,"op":"intent","revision":s(p, "revision"),"intentRoot":now["root"],"editor":0,"removeBytes":now["intentBytes"],"text":s(p, "text")});
+    let saved = if project.contains('~') {
+        let now = rpc(hub, c, "project.home", json!({"project":project})).await?["result"].clone();
+        rpc(hub, c, "project.home", edit(&now)).await?["result"].clone()
+    } else {
+        crate::enterprise::policy::check_rpc(&hub.cfg.home, "project.home", p).map_err(|e| err(e.to_string()))?;
+        let now = crate::commands::home::read_plain(root, &json!({"project":project})).await;
+        crate::commands::home::read_plain(root, &edit(&now)).await
+    };
+    match saved["error"].as_str() { Some(e) => Err(err(e)), None => Ok(()) }
 }
 /// The project's home page (feature "projecthome"), from the hub's own snapshot (`commands/home.rs`) and project card (`settings/fab.rs` `look_project`):
 /// the goal and notes as written, the parts to order (name, kind, fab file), the boards (the snapshot's, then the card's board files, paths from the
@@ -985,7 +1022,10 @@ pub fn project_home(project: &str, snap: &Value, card: &Value) -> Value {
     let warnings: Vec<&str> = card["estimate_warnings"].as_str().unwrap_or("").split("; ").map(str::trim).filter(|w| !w.is_empty()).collect();
     json!({"project": project, "root": root, "intent": intent, "parts": parts, "boards": boards,
         "mech": mech.iter().map(|(p, n, z)| json!({"path": p, "name": n, "size": z})).collect::<Vec<_>>(),
-        "leadDays": card["lead_days"].as_u64().unwrap_or(0), "warnings": warnings})
+        "leadDays": card["lead_days"].as_u64().unwrap_or(0), "warnings": warnings,
+        "readme": arts("readme").next().map(|a| rel(a["path"].as_str().unwrap_or(""))).unwrap_or_default(),
+        // only a goal read whole can be saved whole: a longer one than the snapshot reads has no revision, and no Edit
+        "revision": if snap["intentComplete"] == true { snap["intentRevision"].as_str().unwrap_or("") } else { "" }})
 }
 // ---- viewers, files, browser (each the hub's own request, for the folder of the thread) ----
 pub(super) async fn root_of(hub: &Arc<Hub>, thread: &str) -> Result<String, Value> {
@@ -1011,7 +1051,7 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
                 let r = result(rpc(hub, c, "boards.list", json!({"thread":th})).await?); let mut v = machines::board_files(&root, s(&r, "board_default"));
                 let list: Vec<String> = r["board_list"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
                 v["boards"] = machines::board_rows(&root, &list, s(&r, "board_default")); v["hasGerbers"] = json!(false); Ok(v) }
-            "viewer.refs" | "viewer.compare" if machines::is_far(th) => Err(err("That is shown on its own machine only for now.")),
+            "viewer.refs" | "viewer.designs" | "viewer.compare" if machines::is_far(th) => Err(err("That is shown on its own machine only for now.")),
             "mech.list" if machines::is_far(th) => {
                 let (_, root) = machines::far_root(hub, th).ok_or_else(|| err("that thread has no folder"))?;
                 let r = rpc(hub, c, "files.dir", json!({"thread": th, "path": "mech", "dir": "mech"})).await?;
@@ -1165,6 +1205,19 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
                 if !action.is_empty() && !crate::files::kicad::follow::act(th, action) { return Err(err("action: on, off, pause or resume")) }
                 Ok(crate::files::kicad::follow::picture(th))
             }
+            // what this window's viewer draws now, for the agent that asked for it (`show`: the push's kind, path and token as they came; `refused`: why it could not)
+            "viewer.state" => {
+                let (st, show) = (&p["state"], &p["show"]);
+                let text = |k: &str| s(st, k).chars().take(4096).collect::<String>();
+                let why: String = s(p, "refused").chars().take(300).collect();
+                if !s(show, "token").is_empty() { crate::present::viewer::show_answered(th, s(show, "kind"), s(show, "path"), s(show, "token"), c.client, &why) }
+                if why.is_empty() {
+                    let mut o = json!({"report":2,"open":text("open"),"key":text("key"),"gerbers":st["gerbers"] == true});
+                    for k in ["part", "file", "dir"] { let v = text(k); if !v.is_empty() { o[k] = json!(v) } }
+                    crate::files::kicad::watch::viewer_report_from(c.client, th, o);
+                }
+                Ok(json!({}))
+            }
             // the Layers menu and Compare (feature "layers"): the hub's own focus rules and comparison paths, so the phones decide nothing
             "viewer.layers" => {
                 let n = |k: &str| p[k].as_u64().unwrap_or(0) as u32;
@@ -1173,6 +1226,11 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
             "viewer.refs" => {
                 let r = result(rpc(hub, c, "history.refs", json!({"thread":th})).await?);
                 Ok(json!({"refs":crate::present::viewer::ref_rows(s(&r, "refs")).into_iter().map(|(kind, label, commit)| json!({"kind":kind,"label":label,"commit":commit})).collect::<Vec<_>>()}))
+            }
+            // what the thread changed in a hardware project's design, which is on main and so in no diff of its own (`viewer.diff`)
+            "viewer.designs" => {
+                let root = crate::files::kicad::canonical::design_root(&root_of(hub, th).await?);
+                Ok(json!({"files":crate::files::git::design_changes(&root, th).await.into_iter().map(|(path, how)| json!({"path":path,"how":how})).collect::<Vec<_>>()}))
             }
             "viewer.compare" => {
                 let root = crate::files::kicad::canonical::design_root(&root_of(hub, th).await?); let (kind, commit, file) = (s(p, "kind"), s(p, "commit"), s(p, "path"));
@@ -1183,7 +1241,8 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
                 let file = if file.is_empty() { s(&r, if kind == "board" { "pcb" } else { "sch" }).to_string() } else if crate::plat::fs::is_abs(file) { file.to_string() } else { format!("{root}/{file}") };
                 let bits = p["bits"].as_u64().unwrap_or(0) as u32;
                 let Some(path) = crate::present::viewer::compare_path(s(&r, "git"), s(&r, "top"), commit, &file, bits) else { return Err(err("that file is not in this repository")) };
-                rpc(hub, c, "kicad.watch", json!({"kind":kind,"root":root,"path":path})).await?; Ok(json!({"root":root}))
+                let r = result(rpc(hub, c, "kicad.watch", json!({"kind":kind,"root":root,"path":path})).await?);
+                Ok(json!({"root":root,"keys":r.get("keys").cloned().unwrap_or(json!([]))}))
             }
             "viewer.probe" => rpc(hub, c, "kicad.probe", json!({"key":s(p, "key"),"name":s(p, "name"),"value":s(p, "value")})).await.map(result),
             "viewer.info" => rpc(hub, c, "kicad.info", json!({"key":s(p, "key"),"at":p["at"],"idx":p["idx"]})).await.map(result),
@@ -1199,11 +1258,26 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
             }
             _ => { // browser
                 if !known_any(hub, &*hub.model().await, th) { return Err(err("unknown thread")) }
+                if matches!(s(p, "op"), "copy" | "cut") { return browser_selection(hub, c, th, s(p, "op")).await }
                 for q in browser_requests(th, p).map_err(|e| err(&e))? { rpc(hub, c, "bots.browser", q).await?; }
                 Ok(json!({}))
             }
         }
     }.await)
+}
+/// The text selected on the page, for the person's own clipboard; a cut also takes it off the page. The helper is asked here because
+/// `bots.browser` answers a copy on the desktop's own socket, which a data/1 reply cannot wait for (a linked machine's answer does come back).
+async fn browser_selection(hub: &Arc<Hub>, c: &mut Conn, th: &str, op: &str) -> Result<Value, Value> {
+    let result = if crate::net::far::is(th) {
+        rpc(hub, c, "bots.browser", json!({"bot":th,"op":op})).await?["result"].clone()
+    } else {
+        rpc(hub, c, "bots.browser", json!({"bot":th,"op":"takeover"})).await?;
+        let page = crate::term::browser::get(hub).ok_or_else(|| err("no browser"))?;
+        let line: Value = serde_json::from_str(&page.ask(th, op, &json!({})).await).unwrap_or(Value::Null);
+        if line["ok"] != true { return Err(err(line["error"].as_str().unwrap_or("the browser did not answer"))) }
+        line["result"].clone()
+    };
+    Ok(json!({"text": result["text"].as_str().unwrap_or("")}))
 }
 /// A tab operation chooses exactly one action. The helper supplies the new
 /// page from the hub setting, never from the client.
@@ -1233,7 +1307,7 @@ pub(crate) fn browser_requests(th: &str, p: &Value) -> Result<Vec<Value>, String
 }
 /// Frames the hub pushes to this connection that a phone's viewer reads: a plot (binary CBOR, or JSON for "none") and a browser frame's announcement.
 pub fn wants_raw(b: &[u8]) -> bool { b.len() > 7 && (0xA0..=0xB7).contains(&b[0]) && b[1] == 1 && b[2..7] == [0x64, b'p', b'l', b'o', b't'] }
-pub fn wants_value(v: &Value) -> bool { matches!(s(v, "t"), "plot" | "shot" | "voice" | "star" | "migrating" | "hub.restarting" | "layout") || (s(v, "t") == "d" && s(v, "k") == "btw") }
+pub fn wants_value(v: &Value) -> bool { matches!(s(v, "t"), "plot" | "sheets" | "shot" | "voice" | "star" | "migrating" | "hub.restarting" | "layout" | "notify" | "tray.quit") || (s(v, "t") == "d" && s(v, "k") == "btw") }
 
 /// `composer.run {thread, text}`: the draft is one of `hello.commands`, run the way the desktop runs it (session/composer.rs). The answer's `kind` says what became of it: `btw` (a side
 /// question, its answer comes as a push `{t:"d",k:"btw",thread,q,a}` to this socket only), `give`, `secret` (the app opens its masked box for `name`; `secret.set` saves), `intent`, or
@@ -1241,8 +1315,10 @@ pub fn wants_value(v: &Value) -> bool { matches!(s(v, "t"), "plot" | "shot" | "v
 async fn composer_run(hub: &Arc<Hub>, c: &mut Conn, p: &Value) -> Result<Value, Value> {
     use crate::session::composer::{btw_answer, intent_edit, word_of, Word, BTW_EMPTY};
     let (th, text) = (s(p, "thread"), s(p, "text"));
-    if !known_any(hub, &*hub.model().await, th) { return Err(err("unknown thread")) }
-    match word_of(text) {
+    let word = word_of(text);
+    // making a project is about no thread, so a draft with none yet can ask for it
+    if !matches!(word, Some(Word::Project(_))) && !known_any(hub, &*hub.model().await, th) { return Err(err("unknown thread")) }
+    match word {
         None => Err(err("not a command of the composer")),
         Some(Word::Btw(q)) if q.is_empty() => Err(err(BTW_EMPTY)),
         Some(Word::Btw(q)) => {
@@ -1316,7 +1392,13 @@ async fn review(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value) -> Option<Resu
         match m {
             "viewer.diff" => {
                 let mut q = json!({"thread":th}); for k in ["from", "to"] { if p.get(k).is_some() { q[k] = p[k].clone() } }
-                rpc(hub, c, "git.diff", q).await.map(result)
+                // git's own words when it fails are in the `result.diff` (files/mod.rs `git.diff`), not in `error`
+                let r = match hub.far_ask(c.client, "git.diff", &q).await {
+                    Some(r) => r,
+                    None => hub.request_here(c, &json!({"id":0,"m":"git.diff","p":q})).await.into_iter().find(|v| v["t"] == "reply").ok_or_else(|| err("no answer"))?,
+                };
+                if r["ok"] == true { return Ok(result(r)) }
+                match r["result"]["diff"].as_str() { Some(why) if r["error"].is_null() => Err(err(why.trim())), _ => Err(super::err_from_rpc(&r)) }
             }
             // the Diff header's Commit & push and PR (the desktop's `git` actions): the hub's git.act in the thread's folder, the message its title;
             // the answer's `text` is git's lines ("commit: …", "push: …", "pr: <url>" or "error: …"). No Revert from a phone; a linked machine's thread: not from here.
@@ -1332,11 +1414,23 @@ async fn review(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value) -> Option<Resu
             "review.page" => {
                 let (page, mut q) = (s(p, "page"), json!({"thread":th}));
                 match page {
+                    // the parts a board's schematic gained, lost or changed since a version `viewer.refs` lists
+                    "bom" if !s(p, "from").is_empty() => {
+                        let (from, file) = (s(p, "from"), s(p, "path"));
+                        if file.split('/').any(|x| x == "..") || file.contains(['\0', '\n', '\t']) { return Err(err("that path is not in this project")) }
+                        let r = result(rpc(hub, c, "history.refs", json!({"thread":th})).await?);
+                        if !crate::present::viewer::ref_rows(s(&r, "refs")).iter().any(|x| x.2 == from) { return Err(err("that version is not in this project")) }
+                        let root = crate::files::kicad::canonical::design_root(&root_of(hub, th).await?);
+                        let file = if file.is_empty() { s(&r, "sch").to_string() } else if crate::plat::fs::is_abs(file) { file.to_string() } else { format!("{root}/{file}") };
+                        let Some(rel) = file.strip_prefix(&format!("{}/", s(&r, "top"))) else { return Err(err("that file is not in this repository")) };
+                        q["a"] = json!(crate::files::rv::hist_git(s(&r, "git"), from, s(&r, "top"), rel)); q["b"] = json!(file);
+                        rpc(hub, c, "review.bom", q).await.map(result)
+                    }
                     "bom" => { for k in ["a", "b"] { if !s(p, k).is_empty() { q[k] = p[k].clone() } } rpc(hub, c, "review.bom", q).await.map(result) }
                     "checks" => { if !s(p, "commit").is_empty() { q["commit"] = p["commit"].clone() } q["trigger"] = json!("manual"); rpc(hub, c, "review.checks", q).await.map(result) }
                     // the newest release already made: its drawing package and files (a read; nothing is released from here)
                     "release" => rpc(hub, c, "review.released", q).await.map(result),
-                    _ => Err(err("page: bom or checks")),
+                    _ => Err(err("page: bom, checks or release")),
                 }
             }
             "review.tick" => rpc(hub, c, "review.tick", json!({"thread":th,"index":p["index"]})).await.map(result),

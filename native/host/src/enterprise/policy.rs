@@ -2209,6 +2209,8 @@ impl PolicyState {
                     | "voice.page"
                     | "voice.view"
                     | "onboard.view"
+                    | "settings.view"
+                    | "settings.act"
                     | "search"
                     | "find"
                     | "turn.interrupt"
@@ -2235,6 +2237,8 @@ impl PolicyState {
                     | "star.nudge"
                     | "telemetry.notice"
                     | "telemetry.notice.act"
+                    | "gitpush.notice"
+                    | "gitpush.notice.act"
                     | "update.status"
                     | "update.check"
                     | "fleet.update.status"
@@ -2243,6 +2247,7 @@ impl PolicyState {
                     | "project.card"
                     | "project.home"
                     | "attachment.get"
+                    | "file.link"
                     | "message.image"
                     | "link.resolve"
                     | "room.posts"
@@ -2250,6 +2255,8 @@ impl PolicyState {
                     | "swarm.list"
                     | "improvements.projects"
                     | "improvements.project"
+                    | "improvements.preview"
+                    | "improvements.diagnostics"
                     | "clone.status"
                     | "clone.dest"
                     | "agents.fresh"
@@ -2376,11 +2383,12 @@ impl PolicyState {
             }
 
             // Git & Code Governance
-            "git.status" | "git.diff" | "history.refs" | "viewer.diff" | "viewer.refs"
+            "git.status" | "git.diff" | "history.refs" | "viewer.diff" | "viewer.refs" | "viewer.designs"
             | "viewer.compare" | "clone.start" | "clone.repos" | "clone.retry" => {
                 self.check_capability(Capability::GitRepoRead)
             }
             "git.revert" => self.check_capability(Capability::ToolsFilesWrite),
+            "project.push" => self.check_capability(Capability::GitPush),
             "git.act" | "viewer.git" => match params["action"].as_str().unwrap_or("commit") {
                 "commit_push" | "push" => self.check_capability(Capability::GitPush),
                 "commit_push_pr" | "pr" => {
@@ -2437,13 +2445,13 @@ impl PolicyState {
             "bot.say" | "bots.say" | "bot.tasks.act" | "bots.give" | "presence.act" => {
                 self.check_capability(Capability::ComputeBotsOperate)
             }
-            "bots.create" | "bots.delete" | "bot.delete" | "bots.routine" | "home.move" => {
+            "bots.create" | "bot.create" | "bots.delete" | "bot.delete" | "bots.routine" | "home.move" => {
                 self.check_capability(Capability::ComputeBotsManage)
             }
             "approval.cards.act" | "approval.grants.revoke" | "prompt.second_machine.act" => {
                 self.check_capability(Capability::ComputeBotsGrant)
             }
-            "room.post" | "room.post.delete" | "room.keep" | "room.delete" | "bots.post"
+            "room.create" | "room.post" | "room.post.delete" | "room.keep" | "room.delete" | "bots.post"
             | "bots.room" | "swarm.create" | "swarm.post" | "swarm.act" => {
                 self.check_capability(Capability::CollabRoomsUse)
             }
@@ -2459,7 +2467,7 @@ impl PolicyState {
             "mgmt.bom.edit" => self.check_capability(Capability::PartsWrite),
             "review.release" => self.check_capability(Capability::PartsRelease),
             "viewer.files" | "viewer.eda" | "viewer.watch" | "viewer.layers" | "viewer.probe" | "viewer.info"
-            | "viewer.rail" | "kicad.watch" | "kicad.probe" | "kicad.info" | "boards.list"
+            | "viewer.rail" | "viewer.state" | "kicad.watch" | "kicad.probe" | "kicad.info" | "boards.list"
             | "kicad.components" | "review.page" | "review.bom" | "review.checks"
             | "review.released" | "review.list" | "kicad.checks.list" | "kicad.checks.watch"
             | "plan.get" | "fab.profile" => self.check_capability(Capability::BoardsRead),

@@ -28,6 +28,11 @@ fn main() {
         out.push_str(&format!("pub const {name}: u64 = {};\n", fold_inputs::stamp(texts.iter().map(String::as_str))));
     }
     write_if_changed(&Path::new(&env::var("OUT_DIR").unwrap()).join("fold_stamps.rs"), &out);
+    // the app (ui/, packed by scripts/build-ui.sh): carried when it was built, an empty pack otherwise (net/webapp.rs)
+    let pack = Path::new("../../ui/dist/app.pack");
+    println!("cargo:rerun-if-changed={}", pack.display());
+    let to = Path::new(&env::var("OUT_DIR").unwrap()).join("app.pack");
+    if pack.is_file() { fs::copy(pack, &to).unwrap(); } else { fs::write(&to, b"").unwrap(); }
     // Windows: the logo and VERSIONINFO of backplane-hub.exe (and every other binary of this crate)
     winres::embed("backplane-hub.exe", "Backplane hub");
 }

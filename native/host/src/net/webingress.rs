@@ -502,7 +502,7 @@ mod tests {
         .await;
         assert!(regular_funnel.starts_with("HTTP/1.1 401 "), "{regular_funnel}");
 
-        // Unpaired /assets/app.js is 401; paired succeeds
+        // Unpaired /assets/app.js is 401; a paired browser gets the app's page
         let unpaired = send_loopback(format!(
             "GET /assets/app.js HTTP/1.1\r\nHost: 127.0.0.1:{backend_port}\r\n\
              X-Forwarded-Host: {authority}\r\nX-Forwarded-Proto: https\r\n\
@@ -515,9 +515,9 @@ mod tests {
         assert!(reg.browser_decide(req_json["id"].as_str().unwrap(), true));
         let session_cookie = reg.browser_wait("person@example.com", &poll_cookie).await.unwrap().unwrap();
         let paired = send_loopback(format!(
-            "GET /assets/app.js HTTP/1.1\r\nHost: 127.0.0.1:{backend_port}\r\n\
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{backend_port}\r\n\
              X-Forwarded-Host: {authority}\r\nX-Forwarded-Proto: https\r\n\
-             Tailscale-User-Login: person@example.com\r\nCookie: __Host-bp_web={session_cookie}\r\n\r\n"
+             Accept: text/html\r\nTailscale-User-Login: person@example.com\r\nCookie: __Host-bp_web={session_cookie}\r\n\r\n"
         ))
         .await;
         assert!(paired.starts_with("HTTP/1.1 200 "), "{paired}");
@@ -1294,6 +1294,7 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
         let paired = crate::net::start::registry(&hub.cfg.home)
             .and_then(|r| crate::auth::browser_device(&r, &req, &login)).is_some();
         match static_asset(&req.target, paired) {
+            _ if paired && crate::net::webapp::present() => crate::net::webapp::reply(&req).unwrap_or_else(|| json_response("404 Not Found", json!({}), "")),
             Some((mime, body)) => crate::wire::response_for("200 OK", mime, SECURITY_HEADERS, body),
             None if !paired => json_response("401 Unauthorized", json!({"state":"unpaired"}), ""),
             None => json_response("404 Not Found", json!({}), ""),
@@ -1374,6 +1375,16 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
             pair_response(&hub, &req, &login).await
         } else {
             json_response("400 Bad Request", json!({"state":"invalid_request"}), "")
+        }
+    } else if crate::net::webapp::present() && req.method == "GET" && !media_route && hub.http_for(req.route()).is_none() {
+        // a page the app draws, opened by its own address, or one of its files outside /assets/; a browser not yet paired gets the pairing page
+        let paired = crate::net::start::registry(&hub.cfg.home).and_then(|r| crate::auth::browser_device(&r, &req, &login)).is_some();
+        match if paired { crate::net::webapp::reply(&req) } else { None } {
+            Some(page) => page,
+            None => match static_asset("/", false).filter(|_| !paired && crate::net::webapp::is_page(&req)) {
+                Some((mime, body)) => crate::wire::response_for("200 OK", mime, SECURITY_HEADERS, body),
+                None => route_json("404 Not Found", json!({})),
+            }
         }
     } else {
         route_json("404 Not Found", json!({}))

@@ -43,10 +43,12 @@ pub fn lean_keeps(k: &str) -> bool {
     if ["tok.epoch", "tok.recount"].contains(&k) || ["turn.last.", "turn.speed.", "turn.models.", "turn.live.", "turn.tier."].iter().any(|p| k.starts_with(p)) || (k.starts_with("tok.") && [".t.", ".td.", ".tr.", ".tm.", ".bl.", ".bm.", ".dv."].iter().any(|p| k.starts_with(&format!("tok{p}")) || k.contains(p))) { return true }
     // the Settings pages' values (present/settings.rs): short strings, one per control
     if ["web.enabled", "settle.idle.minutes", "settle.personal.minutes", "settle.done", "restart.continue", "thread.env", "agent.provider", "agent.model", "models.favorites", "telemetry.share", "telemetry.usage.asked", "telemetry.asked", "telemetry.usage.generation", "telemetry.choice.revision", "telemetry.reset", "telemetry.notice", "onboard.usage", "update.channel", "update.silent.app", "update.silent.providers", "update.silent.peers", "text.provider", "text.model", "kicad.path", "freecad.path", "kicad.ipc", "eda.backend", "tscircuit.path", "viewer.board3d", "viewer.mech", "plan.routing", "fallback.chain", "fallback.on", "fallback.add.provider", "fallback.add.model", "recall.bots", "browser.start"].contains(&k) || ["push.webhook.", "notify.", "tz.rule.", "eda.project."].iter().any(|p| k.starts_with(p)) { return true }
-    // Settings, Voice (voice/page.rs, drawn by present/settings.rs from this copy): the engine, the model and the microphone, and the dictionary's
-    // entries and learned fixes (a short line each, a removed one is gone, `blank_gone`). Without them every choice there looked unchosen (matrix S09).
+    // Settings, Voice (voice/page.rs, drawn by present/settings.rs from this copy): every choice there, a word each, and the dictionary's entries and
+    // learned fixes (a short line each, a removed one is gone, `blank_gone`). Without them a choice looked unchosen however often it was made (matrix S09).
     if k.starts_with("mouse.") { return true }
-    if ["voice.engine", "voice.model", "voice.device"].contains(&k) || k.starts_with("voice.e.") || k.starts_with("voice.l.") { return true }
+    if k.starts_with("voice.") { return true }
+    // Settings' tray icon, default subagent effort and design mode: a word each (data/settings.rs tests that every choice on a page is kept)
+    if ["tray.enabled", "task.effort.default", "viewer.designMode"].contains(&k) { return true }
     // Settings, Rules and task board: the person's standing rules and the task board's items (a few, each at most a few KB; a removed one is gone, `blank_gone`)
     if k.starts_with("rule.") || k.starts_with("board.") { return true }
     // Settings, Threads and git, its Git section (present/settings.rs `git`): git.auto_push and git.off_branch, one on/off value each; without them both chips always looked Off (#1232)
@@ -89,8 +91,7 @@ pub fn lean_keeps_prefix_full(prefix: &str) -> bool {
         "tz.rule.",
         "eda.project.",
         "bot.tools.",
-        "voice.e.",
-        "voice.l.",
+        "voice.",
         "focus.",
         "secret.ask.",
         "alert.",
@@ -357,7 +358,7 @@ mod tests {
         for k in ["task.budget.default_usd", "task.budget.thread.t1", "task.budget.paused.t1"] { assert!(lean_keeps(k), "{k}: optional per-task budget setting and pause prompt"); }
         for k in ["quota.stop.five_hour_pct", "quota.stop.weekly_pct", "quota.stop.override.t1", "quota.stop.paused.t1"] { assert!(lean_keeps(k), "{k}: optional unattended usage-window stop setting and pause prompt"); }
         for k in ["focus.enabled", "focus.rhythm", "focus.solo_calendar"] { assert!(lean_keeps(k), "{k}: opt-in Executive Focus / Chief-of-Staff settings"); }
-        for k in ["voice.engine", "voice.model", "voice.device", "voice.e.kicad", "voice.l.jason"] { assert!(lean_keeps(k), "{k}: Settings, Voice shows it"); }
+        for k in ["voice.engine", "voice.model", "voice.device", "voice.always", "voice.eot", "voice.cmd.send", "voice.e.kicad", "voice.l.jason"] { assert!(lean_keeps(k), "{k}: Settings, Voice shows it"); }
         for k in ["tok.dv.2026-11-19|grok", "tok.1b.dv.2026-11-19|pi"] { assert!(lean_keeps(k), "{k}: Settings › Accounts says what a provider without a usage reading ran today (provider_usage.rs)"); }
         for k in ["tok.t.t1", "tok.1b.t.t1", "tok.1b.tm.t1", "turn.last.t1", "turn.speed.t1", "turn.models.t1", "turn.live.t1", "tok.epoch", "tok.recount"] { assert!(lean_keeps(k), "{k}"); }
         for k in ["onboard.step", "onboard.skipped", "onboard.seen", "onboard.done", "onboard.checks", "onboard.usage", "freecad.path"] { assert!(lean_keeps(k), "{k}: setup reads it, and without it every press forgets the last"); }

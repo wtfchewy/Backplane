@@ -277,12 +277,26 @@ fn plan_inner(f: &Fold, at: u64, id: &Value, method: &str, p: &Value, cx: &Ctx) 
         "fallback.switch" => switch(f, at, id, p, cx, true),
         "accounts.select" => account_select(f, at, id, p, cx, "person"),
         "accounts.choose" => { let by = s(p, "by", ""); account_select(f, at, id, p, cx, &by) }
-        "thread.fork" => fork(f, at, id, &th, cx),
+        "thread.fork" => fork(f, at, id, &th, p, cx),
         "thread.back" => back(f, at, id, &th, cx),
         "order.buy" => buy(f, at, id, &th, &cx.buy),
         "order.cancel" => cancel_buy(f, at, id, &th, p, &cx.cancel_buy),
         _ => None,
     }
+}
+
+/// The id a client chose for a thread it is about to make (`newId`).
+enum Asked { None, Free(String), Done(Box<Plan>) }
+
+/// `newId`: a client that draws the new thread at once names it itself, with a UUID. Sent again after a lost reply it answers the thread it made
+/// (`same` says the one held is that one), so a retry never makes two; any other word, or another thread's id, is refused.
+fn asked_id(f: &Fold, id: &Value, p: &Value, same: impl Fn(&str) -> bool) -> Asked {
+    let want = s(p, "newId", ""); if want.is_empty() { return Asked::None }
+    let done = |reply: Value| Asked::Done(Box::new(Plan { events: vec![], reply, stop: None, wt: None, scratch: None, chat: None, act: None }));
+    let uuid = want.len() == 36 && want.bytes().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_digit() || (b'a'..=b'f').contains(&c) });
+    if !uuid { return done(err(id, "newId must be a lowercase UUID.")) }
+    if !f.threads.contains_key(&want) { return Asked::Free(want) }
+    done(if alive(f, &want) && same(&want) { made(id, &want) } else { err(id, "That thread id is taken.") })
 }
 
 /// Hub.thread_create: a thread of a project, as the person asked; a retry with the same creationKey is the same thread.
@@ -294,6 +308,7 @@ fn create(f: &Fold, at: u64, id: &Value, p: &Value, new_root: Option<(&str, usiz
     let chat = project == crate::sidebar::CHATS;
     let n = new_root.map_or(f.n(), |r| r.1);
     let mut th = forced_id.map(str::to_string).unwrap_or_else(|| hub_id("t", at, n));
+    match asked_id(f, id, p, |held| tree_project(f, held) == project) { Asked::None => {} Asked::Free(want) => th = want, Asked::Done(plan) => return Some(*plan) }
     if !key.is_empty() {
         let hex = key.len() == 32 && key.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
         let live = f.projects.get(&project).map_or(false, |x| !x.removed && !x.root.is_empty()) && !scratch && !chat;
@@ -507,9 +522,10 @@ fn cancel_buy(f: &Fold, at: u64, id: &Value, th: &str, p: &Value, cb: &CancelBuy
     })
 }
 
-fn fork(f: &Fold, at: u64, id: &Value, src: &str, cx: &Ctx) -> Option<Plan> {
+fn fork(f: &Fold, at: u64, id: &Value, src: &str, p: &Value, cx: &Ctx) -> Option<Plan> {
     let Some(t) = f.threads.get(src) else { return Some(Plan { events: vec![], reply: err(id, "no such thread"), stop: None, wt: None, scratch: None, chat: None, act: None }) };
-    let n = f.n(); let th = hub_id("t", at, n);
+    let n = f.n();
+    let th = match asked_id(f, id, p, |held| f.forks.get(held).is_some_and(|from| from == src)) { Asked::Free(th) => th, Asked::None => hub_id("t", at, n), Asked::Done(plan) => return Some(*plan) };
     let scratch = t.project == "scratch"; let chat = t.project == crate::sidebar::CHATS; let root = f.projects.get(&t.project).map(|x| x.root.clone()).unwrap_or_default();
     let env = if scratch || chat || t.worktree.is_empty() { "local" } else { "worktree" };
     let why = format!("This thread is a fork of \"{}\" ({src}). You continue its work from where it stands; its conversation so far, oldest first:", t.title);

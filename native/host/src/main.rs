@@ -136,19 +136,22 @@ fn main() {
     {
         if tray::cli_wants_tray(&raw_args) && tray::macos::has_gui_session() {
             tray::macos::run_main_thread(move || {
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(workers)
-                    .enable_all()
-                    .build()
-                    .expect("the hub's runtime")
-                    .block_on(hub_main(inherited));
+                runtime(workers).block_on(hub_main(inherited));
                 tray::macos::shutdown_appkit();
             });
             return;
         }
     }
     let _ = raw_args;
-    tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build().expect("the hub's runtime").block_on(hub_main(inherited))
+    runtime(workers).block_on(hub_main(inherited))
+}
+
+/// A data/1 call that reaches an account's CLI needs about 2 MB of stack in a debug build, which is all tokio gives a worker: it took the hub down.
+/// The rest is only address space until it is used.
+const WORKER_STACK: usize = 8 << 20;
+
+fn runtime(workers: usize) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(workers).thread_stack_size(WORKER_STACK).enable_all().build().expect("the hub's runtime")
 }
 
 async fn hub_main(inherited: Option<String>) {

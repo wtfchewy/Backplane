@@ -398,6 +398,7 @@ pub async fn snapshot(cwd: &str, thread: &str) -> Result<String, String> {
     with_safe_if_needed(cwd, async {
         let gd = seq(run(cwd, &["rev-parse", "--absolute-git-dir"]).await, false)?;
         let idx = format!("{gd}/backplane-{}.index", b64url(thread));
+        let _turn = index_turn(&idx).await;
         seed_in(cwd, &gd, &idx).await?;
         seq(run_idx(cwd, &idx, &["add", "-A"]).await, false)?;
         seq(run_idx(cwd, &idx, &["write-tree"]).await, false)
@@ -446,6 +447,18 @@ pub async fn checkpoint_count(cwd: &str, thread: &str) -> u64 {
     let r = proc_ro("git", &["for-each-ref", "--format=%(refname)", &format!("refs/backplane/checkpoints/{}/turn/", b64url(thread))], cwd, &[]).await;
     if r.code == 0 { r.out.lines().filter(|l| !l.trim().is_empty()).count() as u64 } else { 0 }
 }
+/// A thread's private index, held by one run of git at a time: a second one finds git's `index.lock` and fails (two windows on one diff, a diff during a checkpoint).
+async fn index_turn(idx: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    type Turn = std::sync::Arc<tokio::sync::Mutex<()>>;
+    static TURNS: std::sync::Mutex<Option<std::collections::HashMap<String, Turn>>> = std::sync::Mutex::new(None);
+    let turn = {
+        let mut g = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(Default::default);
+        if m.len() > 256 { m.retain(|_, t| std::sync::Arc::strong_count(t) > 1); } // nobody holds or waits for the others
+        m.entry(idx.to_string()).or_default().clone()
+    };
+    turn.lock_owned().await
+}
 fn diff_args<'a>(a: &'a str, b: &'a str) -> Vec<&'a str> { vec!["-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", a, b, "--"] }
 /// Git.run.capped: git through the cap (a file past 64 KB of changes, a diff past 128 KB, more than 150 files, are summarised).
 async fn run_capped(cwd: &str, args: &[&str]) -> Ran { sh_ro(&format!("{SAFE}{DIFF_CAP}"), args, cwd, &[]).await }
@@ -473,6 +486,7 @@ pub async fn checkpoint_revert(cwd: &str, thread: &str, n: u64) -> String {
     let go = with_safe_if_needed(cwd, async {
         let gd = seq(run(cwd, &["rev-parse", "--absolute-git-dir"]).await, false)?;
         let idx = format!("{gd}/backplane-{}.index", b64url(thread));
+        let _turn = index_turn(&idx).await;
         let tree = seq(run(cwd, &["rev-parse", "--verify", &format!("{}^{{tree}}", checkpoint_ref(thread, n))]).await, false)?;
         seed_in(cwd, &gd, &idx).await?;
         seq(run_idx(cwd, &idx, &["add", "-A"]).await, false)?;
@@ -610,6 +624,27 @@ pub async fn refs(cwd: &str, thread: &str) -> String {
     for (refname, oid) in snaps { out.push_str(&format!("snap\t{refname}\t{oid}\n")); }
     out
 }
+/// How a thread left a design file: `added`, `changed` or `removed`, and its path from `root`.
+pub type DesignChange = (String, &'static str);
+/// The design files `thread` changed, the latest first. A hardware project's design goes straight to main (agents/design.rs), where no branch tells one
+/// thread's work from another's: the trailer its commits carry does. A file it made and took away again is not a change.
+pub async fn design_changes(root: &str, thread: &str) -> Vec<DesignChange> {
+    let key = crate::agents::design::THREAD_TRAILER;
+    let (grep, format) = (format!("--grep={key}: {thread}"), format!("--format=%x01%(trailers:key={key},valueonly,separator=%x2c)"));
+    let r = read("git", &["-c", "core.quotepath=false", "log", "-n", "500", "--no-renames", "--name-status", "--relative", "--fixed-strings", &grep, &format], root, &[]).await;
+    if r.code == 0 { changes_of(&r.out, thread) } else { Vec::new() }
+}
+fn changes_of(log: &str, thread: &str) -> Vec<DesignChange> {
+    let (mut seen, mut mine): (Vec<(String, char, char)>, bool) = (Vec::new(), false);
+    for line in log.lines() {
+        // (`--grep` finds t1-12 when it looks for t1-1)
+        if let Some(of) = line.strip_prefix('\u{1}') { mine = of.split(',').any(|x| x.trim() == thread); continue }
+        let Some((how, path)) = line.split_once('\t').filter(|(h, p)| mine && h.len() == 1 && crate::files::kicad::canonical::is_design(p)) else { continue };
+        let how = how.chars().next().unwrap_or('M');
+        match seen.iter_mut().find(|x| x.0 == path) { Some(x) => x.2 = how, None => seen.push((path.to_string(), how, how)) } // the newest commit first
+    }
+    seen.into_iter().filter_map(|(path, last, first)| match (first, last) { ('A', 'D') => None, (_, 'D') => Some((path, "removed")), ('A', _) => Some((path, "added")), _ => Some((path, "changed")) }).collect()
+}
 /// Just the git dir and top lines (`history.steps` needs only those, not branches/tags/log).
 pub async fn repo_dirs(cwd: &str) -> String {
     match resolve_repo_dirs(cwd).await {
@@ -724,6 +759,17 @@ mod tests {
     #[test] fn b64url_matches_rfc4648() {
         for (s, e) in [("", ""), ("f", "Zg"), ("fo", "Zm8"), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy"), ("t1793832639-1684539", "dDE3OTM4MzI2MzktMTY4NDUzOQ"), ("a?>b", "YT8-Yg")] { assert_eq!(b64url(s), e) }
         assert_eq!(checkpoint_ref("t1", 3), "refs/backplane/checkpoints/dDE/turn/3");
+    }
+    /// Two windows on one thread ask for its diff at once, and a checkpoint is taken meanwhile: each waits its turn for the private index.
+    #[tokio::test] async fn diffs_and_a_checkpoint_at_once_all_answer() {
+        let d = tmp("turns"); g(&d, &["init", "-q"]).await; g(&d, &["config", "core.autocrlf", "false"]).await;
+        std::fs::write(format!("{d}/a.txt"), "one\n").unwrap(); g(&d, &["add", "-A"]).await; g(&d, &["commit", "-qm", "i"]).await;
+        checkpoint_capture(&d, "t", 0).await.unwrap(); std::fs::write(format!("{d}/a.txt"), "two\n").unwrap();
+        let ((a, b), (c, n)) = tokio::join!(
+            async { tokio::join!(diff(&d, "t", "0", "-1"), diff(&d, "t", "0", "-1")) },
+            async { tokio::join!(diff(&d, "t", "0", "-1"), checkpoint_capture(&d, "t", 1)) });
+        for x in [&a, &b, &c] { assert!(x.contains("+two"), "{x}") }
+        assert!(n.is_ok(), "{n:?}");
     }
     #[test] fn failed_words() { assert!(failed("error: x")); assert!(failed("a\nerror: b")); assert!(!failed("fine error: x")); assert!(!failed("")) }
     /// The native index seed (index_seed, was scripts/index_seed.sh through sh): the thread's private
@@ -1093,6 +1139,21 @@ mod tests {
         let (info, skip) = parse_ls_files_tagged_stage(raw);
         assert_eq!(info, b"100644 1111111111111111111111111111111111111111 0\tcode.py\0100644 2222222222222222222222222222222222222222 0\thw/board.kicad_pcb\0");
         assert_eq!(skip, vec!["hw/board.kicad_pcb".to_string()]);
+    }
+    #[tokio::test] async fn a_threads_design_changes_are_its_own_commits_net() {
+        let d = tmp("design-changes"); g(&d, &["init", "-q", "-b", "main"]).await;
+        let commit = |files: &'static [(&'static str, &'static str)], thread: &'static str| { let d = d.to_string(); async move {
+            for (f, text) in files { let p = format!("{d}/{f}"); if text.is_empty() { std::fs::remove_file(p).unwrap() } else { std::fs::create_dir_all(std::path::Path::new(&p).parent().unwrap()).unwrap(); std::fs::write(p, text).unwrap() } }
+            g(&d, &["add", "-A"]).await; g(&d, &["commit", "-qm", &format!("design: x\n\n{}", crate::agents::design::design_body(thread, "Route it", "turn", ""))]).await;
+        } };
+        commit(&[("hw/a.kicad_pcb", "1"), ("hw/a.kicad_sch", "1"), ("hw/old.step", "1")], "t1-12").await;
+        commit(&[("hw/a.kicad_pcb", "2"), ("hw/b.kicad_pcb", "1"), ("hw/gone.step", "1"), ("hw/main.c", "1")], "t1-1").await;
+        commit(&[("hw/b.kicad_pcb", "2"), ("hw/gone.step", ""), ("hw/old.step", "")], "t1-1").await;
+        let names = |v: Vec<DesignChange>| { let mut v: Vec<String> = v.into_iter().map(|(p, how)| format!("{how} {p}")).collect(); v.sort(); v };
+        assert_eq!(names(design_changes(&d, "t1-1").await), ["added hw/b.kicad_pcb", "changed hw/a.kicad_pcb", "removed hw/old.step"]);
+        assert_eq!(names(design_changes(&format!("{d}/hw"), "t1-12").await), ["added a.kicad_pcb", "added a.kicad_sch", "added old.step"], "from the project's own folder");
+        assert!(design_changes(&d, "t9").await.is_empty() && design_changes(&tmp("design-none"), "t1-1").await.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
     #[tokio::test] async fn native_refs_lists_head_base_branches_tags_commits_and_non_repo_fallback() {
         let d = tmp("refs-native");

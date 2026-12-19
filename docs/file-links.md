@@ -21,6 +21,11 @@ Who may ask: the hub token or a live paired device's token (Bearer, cookie or `?
 browser's cookie. A device that has been revoked is refused on its next request. The hub never answers 304: a conditional or ranged
 request is checked again like any other, so a revoked device or browser gets 401 even with a valid ETag.
 
+A view that cannot send a header (a phone's picture, video and PDF views) asks over data/1 for `file.link {path}`, where `path` is a `/file`,
+`/files/get` or `/blob/<sha256>` address, and gets `{path, until}`: the same address with `&grant=...` at its end (`Auth::grant`). That link
+reads that one file for an hour without another credential, and stops with its device's pairing. The app never puts its own token in a URL a
+view loads. A browser is refused: it has its cookie.
+
 A paired browser (`Who::Browser`) gets less: only files under projects, worktrees and `<home>/attachments` (not `far-files` and not
 `files.share.roots`). With `thread=<id>` the file must also be inside that thread's folder.
 

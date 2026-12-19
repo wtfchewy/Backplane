@@ -684,6 +684,8 @@ impl Hub {
     pub fn detach(&self, client: u64) { crate::settings::accounts_hub::revoke_client(client); crate::settings::signin_remote::forget(client); lock_or_recover(&self.outboxes).remove(&client); lock_or_recover(&FAR_READS).retain(|(c, _), _| *c != client); self.desks.forget(client); if let Some(p) = self.pairing.get() { p.forget(client) } crate::session::forget(client); crate::files::kicad::watch::client_gone(client); if let (Some(r), Some(h)) = (self.far_router.get(), self.me.get().and_then(|w| w.upgrade())) { r.client_gone(&h, client); } }
     /// Installs the pairing registry and the /auth routes (net lane). Call it BEFORE the listener accepts: until then, devices-v1.json read once at start
     /// decides and no /auth route exists. Afterwards the registry decides every request.
+    /// A link to one file for the device this client is (`Auth::grant`).
+    pub fn file_link(&self, client: u64, target: &str, until: u64) -> Option<String> { self.auth.grant(target, self.pairing.get().and_then(|p| p.device_of(client)).as_deref(), until) }
     pub fn set_pairing(&self, p: Arc<dyn Pairing>, r: Arc<dyn AuthRoute>) { self.auth.set_pairing(p.clone()); let _ = self.pairing.set(p); let _ = self.auth_route.set(r); }
     pub fn auth_route(&self) -> Option<Arc<dyn AuthRoute>> { self.auth_route.get().cloned() }
     /// A connection id for an HTTP request (the /auth routes remember it).

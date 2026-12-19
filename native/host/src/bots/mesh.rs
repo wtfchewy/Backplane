@@ -62,13 +62,18 @@ pub fn member_in(x: &str, from: &str, bot_id: impl Fn(&str) -> Option<String>, l
     }
 }
 
+/// The machine id a home already has
+pub(crate) fn kept_mid(home: &std::path::Path) -> Option<String> {
+    let have = std::fs::read_to_string(home.join("machine-id")).unwrap_or_default().trim().to_string();
+    (have.len() == 16 && have.bytes().all(|c| c.is_ascii_hexdigit())).then_some(have)
+}
+
 impl Bots {
     /// This machine's id, made on first use
     pub fn my_mid(&self) -> String {
         self.far.mesh.mine.get_or_init(|| {
+            if let Some(have) = kept_mid(&self.hub.cfg.home) { return have }
             let p = self.hub.cfg.home.join("machine-id");
-            let have = std::fs::read_to_string(&p).unwrap_or_default().trim().to_string();
-            if have.len() == 16 && have.bytes().all(|c| c.is_ascii_hexdigit()) { return have }
             let id = hex::encode(crate::net::pairing::urandom(8));
             let _ = std::fs::write(&p, &id); id
         }).clone()

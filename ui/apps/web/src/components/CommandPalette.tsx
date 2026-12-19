@@ -1,0 +1,2561 @@
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { openNewSwarm } from "../backplane/crew/swarmDialogStore";
+import { openCloneDialog } from "../backplane/projects/cloneDialogStore";
+import { openProjectDialog } from "../backplane/projects/projectDialogStore";
+import { openReportDialog } from "../backplane/report/report";
+import { HARDWARE_VIEW_META } from "../backplane/viewers/hardwareViewMeta";
+import { useHardwareViews } from "../backplane/viewers/useHardwareViews";
+import { msg, T, useGT, useMessages, Var } from "gt-react";
+import { type MessageResolver } from "../i18n/messages";
+import { ThreadContextDragGhost } from "./chat/ThreadContextDragGhost";
+
+import {
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
+import {
+  canCreateProjectInEnvironment,
+  getNewProjectPathPreview,
+  getAddProjectInitialQuery,
+} from "@t3tools/client-runtime/operations/projects";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { connectionStatusText } from "@t3tools/client-runtime/connection";
+import {
+  canPreloadBrowsePath,
+  createBrowseNavigationCoordinator,
+  filterFilesystemBrowseEntries,
+  getFilesystemBrowsePath,
+  getFilesystemBrowseTabCompletion,
+} from "@t3tools/client-runtime/state/filesystem";
+import {
+  isAtomCommandInterrupted,
+  settlePromise,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
+import {
+  AuthOrchestrationOperateScope,
+  AuthFilesystemReadScope,
+  type EnvironmentId,
+  type FilesystemBrowseResult,
+  PRIMARY_LOCAL_ENVIRONMENT_ID,
+  type Project,
+  resolveEnvironmentMachineKind,
+  type ScopedProjectRef,
+} from "@t3tools/contracts";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { useNavigate, useRouter } from "@tanstack/react-router";
+import {
+  ArrowLeftIcon,
+  CheckIcon,
+  ChevronRightIcon,
+  CornerLeftUpIcon,
+  FileSearchIcon,
+  FolderGit2Icon,
+  GitBranchPlusIcon,
+  FolderIcon,
+  FolderOpenIcon,
+  FolderPlusIcon,
+  MessageSquareDashedIcon,
+  LinkIcon,
+  MessageSquareIcon,
+  MessageSquareWarningIcon,
+  PaletteIcon,
+  SettingsIcon,
+  MonitorIcon,
+  PinIcon,
+  PinOffIcon,
+  SquarePenIcon,
+  TextSearchIcon,
+  WaypointsIcon,
+} from "lucide-react";
+import { openThreadFind } from "./chat/threadFindStore";
+import { dispatchPreviewAction } from "./preview/previewActionBus";
+import { previewBridge } from "./preview/previewBridge";
+import {
+  useDeferredValue,
+  useEffect,
+  useId,
+  useReducer,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
+import type { LegendListRef } from "@legendapp/list/react";
+import { useAtomValue } from "@effect/atom-react";
+
+import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
+import { hubIsOnThisComputer } from "../environments/primary/target";
+import { useHandleNewThread } from "../hooks/useHandleNewThread";
+import { useActiveCopyReferenceTarget } from "../hooks/useActiveCopyReferenceTarget";
+import { appOrigin } from "../appOrigin";
+import { copyActiveReference, resolveActiveReferenceCopyTarget } from "../lib/copyThreadReference";
+import { moveDraftToProject } from "../lib/moveDraftToProject";
+import {
+  queueWorkspaceFocusFromPalette,
+  restoreWorkspaceFocusFromPalette,
+} from "../lib/workspaceFocus";
+import { updateClientSettings, useClientSettings } from "../hooks/useSettings";
+import { useStableCallback } from "../hooks/useStableCallback";
+import { readLocalApi } from "../localApi";
+import { filesystemEnvironment, useFilesystemReadAccess } from "../state/filesystem";
+import { projectEnvironment } from "../state/projects";
+import { useEnvironmentQuery } from "../state/query";
+import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
+import { useAtomCommand } from "../state/use-atom-command";
+import { useOrchestrationCommand } from "../state/use-orchestration-command";
+import { useAtomQueryRunner } from "../state/use-atom-query-runner";
+import { useScratchProject } from "../hooks/useScratchProject";
+import { useNewProject } from "../hooks/useNewProject";
+import { useSetEnvironmentPinned } from "../hooks/useEnvironmentPin";
+import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
+import { reportProjectFailure, useProjectPin } from "../hooks/useProjectGroupUpdate";
+import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
+import {
+  useAnyEnvironmentHiding,
+  useHiddenThreadKeys,
+  useEnvironmentThreadRefs,
+  useProjects,
+  useVisibleThreadShells,
+  waitForProject,
+} from "../state/entities";
+import { visibleLinkedThreads } from "@t3tools/client-runtime/state/threads";
+import { filterSearchableThreads } from "@t3tools/client-runtime/state/thread-search";
+import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib/chatThreadActions";
+import {
+  appendBrowsePathSegment,
+  findProjectByPath,
+  getBrowseDirectoryPath,
+  hasTrailingPathSeparator,
+  inferProjectTitleFromPath,
+  isExplicitRelativeProjectPath,
+  isFilesystemBrowseQuery,
+  isScratchProject,
+  isUnrepresentablePickedProjectPath,
+  isUnsupportedWindowsProjectPath,
+  resolveProjectPathForDispatch,
+} from "@t3tools/client-runtime/state/projects";
+import { resolvePastedPath } from "@t3tools/shared/path";
+import {
+  dispatchCommandPalette,
+  getCommandPaletteReturnFocus,
+  useCommandPaletteMount,
+  useCommandPalettePopupMount,
+  useCommandPaletteStore,
+} from "../commandPaletteStore";
+import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
+import { getLatestThreadForProject, sortThreads } from "@t3tools/client-runtime/state/thread-sort";
+import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
+import {
+  getLocalFileManagerName,
+  isMacPlatform,
+  isWindowsPlatform,
+  newProjectId,
+} from "../lib/utils";
+import { buildThreadRouteParams } from "../threadRoutes";
+import {
+  resolveCommandPaletteProject,
+  ADDON_ICON_CLASS,
+  browseInputEndPaddingClass,
+  buildBrowseGroups,
+  buildRootGroups,
+  buildLinkedThreadActionItems,
+  buildCommandPaletteRows,
+  enumerateCommandPaletteItems,
+  newThreadNoProjectIndex,
+  findHighlightedCommandPaletteItem,
+  type CommandPaletteActionItem,
+  type CommandPaletteOpenIntent,
+  type CommandPaletteProject,
+  type CommandPaletteReturnContext,
+  type CommandPaletteSubmenuItem,
+  type CommandPaletteView,
+  filterCommandPaletteGroups,
+  buildNestedSearchItems,
+  getCommandPaletteInputPlaceholder,
+  getCommandPaletteMode,
+  ITEM_ICON_CLASS,
+  RECENT_THREAD_LIMIT,
+  createCommandPaletteSearchState,
+  type CommandPaletteGroup,
+  resolveAddProjectEntry,
+  type AddProjectEnvironmentOption,
+  getEnvironmentBrowsePlatform,
+  reduceCommandPaletteSearchState,
+  type SearchOverlayMode,
+} from "./CommandPalette.logic";
+import { resolveEnvironmentOptionLabel } from "./BranchToolbar.logic";
+import { CommandPaletteContent, type PendingInputSelection } from "./CommandPaletteContent";
+import {
+  selectCommandPaletteClientSettings,
+  useEnvironmentLookups,
+  useProjectLookups,
+  useSortedProjectGroups,
+} from "./CommandPaletteLookups";
+import {
+  buildNewThreadInProjectItems,
+  buildProjectSearchItems,
+} from "./CommandPaletteProjectItems";
+import { CommandPaletteSubmitButton, NewProjectSummary } from "./CommandPaletteAddProject";
+import { useCommandPaletteThreadActions } from "./CommandPaletteThreadActions";
+import {
+  CommandPaletteThreadQueryContext,
+  useCommandPaletteThreadItems,
+} from "./CommandPaletteThreadItems";
+import { useCommandPaletteSettingsItems } from "./CommandPaletteSettingsItems";
+import { useCommandPaletteThemeItems } from "./CommandPaletteThemeItems";
+import {
+  CommandPaletteVirtualizedResults,
+  scrollCommandPaletteRowIntoView,
+} from "./CommandPaletteResults";
+import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
+import { ProjectFilePicker } from "./files/ProjectFilePicker";
+import { primaryServerKeybindingsAtom } from "../state/server";
+import { resolveShortcutCommand, threadJumpIndexFromCommand } from "../keybindings";
+import { CommandDialog, CommandDialogPopup, CommandFooterAction } from "./ui/command";
+import { stackedThreadToast, toastManager } from "./ui/toast";
+import { ComposerHandleContext, useComposerHandleContext } from "../composerHandleContext";
+import type { ChatComposerHandle } from "./chat/ChatComposer";
+import {
+  isPickableProjectMember,
+  pickableProjectGroups,
+} from "@t3tools/client-runtime/state/project-grouping";
+import { buildSidebarProjectPickerEntries } from "../sidebarProjectGrouping";
+import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
+import { threadRecentUse } from "@t3tools/shared/paletteSearch";
+
+const EMPTY_BROWSE_ENTRIES: FilesystemBrowseResult["entries"] = [];
+const ADD_PROJECT_ENTRY_GROUP = "add-project";
+const NEW_THREAD_IN_GROUP = "projects";
+const latestProjectOpen = new Map<DraftId | null, symbol>();
+
+/** The submenu an open intent starts in; its groups resolve while rendering. */
+function openIntentView(
+  intent: CommandPaletteOpenIntent | null,
+  resolve: MessageResolver,
+): CommandPaletteView | null {
+  switch (intent?.kind) {
+    case "add-project":
+      return {
+        addonIcon: <FolderPlusIcon className={ADDON_ICON_CLASS} />,
+        groups: [{ value: ADD_PROJECT_ENTRY_GROUP, label: "", items: [] }],
+      };
+    case "new-thread-in":
+      return {
+        addonIcon: <SquarePenIcon className={ADDON_ICON_CLASS} />,
+        groups: [{ value: NEW_THREAD_IN_GROUP, label: resolve(msg("Projects")), items: [] }],
+      };
+    case "change-theme":
+      return {
+        addonIcon: <PaletteIcon className={ADDON_ICON_CLASS} />,
+        groups: [{ value: "themes", label: resolve(msg("Change theme")), items: [] }],
+      };
+    case "search":
+    case "change-workspace-folder":
+    case undefined:
+      return null;
+  }
+}
+
+const NEW_THREAD_NO_PROJECT_VALUE = "new-thread-in:no-project";
+
+export function CommandPalette({ children }: { children: ReactNode }) {
+  useCommandPaletteMount();
+  const state = useCommandPaletteStore();
+  const setOpen = (open: boolean) => dispatchCommandPalette({ _tag: "SetOpen", open });
+  const openFileSearch = (context: CommandPaletteReturnContext) =>
+    dispatchCommandPalette({ _tag: "OpenChildSearch", mode: "files", context });
+  const composerHandleRef = useRef<ChatComposerHandle | null>(null);
+
+  return (
+    <ComposerHandleContext value={composerHandleRef}>
+      <ThreadContextDragGhost />
+      <CommandDialog
+        open={state.open}
+        onOpenChange={(open, eventDetails) => {
+          // Held Escape emits repeat keydowns; only a fresh press should step back or close.
+          if (!open && eventDetails.reason === "escape-key" && eventDetails.event.repeat) {
+            eventDetails.cancel();
+            return;
+          }
+          if (!open && eventDetails.reason === "escape-key" && state.mode !== "command") {
+            eventDetails.cancel();
+            dispatchCommandPalette({ _tag: "BackToCommand" });
+            return;
+          }
+          setOpen(open);
+        }}
+      >
+        <div className="contents" inert={state.open}>
+          {children}
+        </div>
+        <CommandPaletteDialog
+          mode={state.mode}
+          session={state.session}
+          openIntent={state.openIntent}
+          setOpen={setOpen}
+          openFileSearch={openFileSearch}
+          initialContext={state.restoredSearch}
+        />
+      </CommandDialog>
+    </ComposerHandleContext>
+  );
+}
+
+function CommandPalettePopupMountMarker() {
+  useCommandPalettePopupMount();
+  return null;
+}
+
+function CommandPaletteDialog(props: {
+  readonly mode: SearchOverlayMode;
+  readonly session: number;
+  readonly openIntent: CommandPaletteOpenIntent | null;
+  readonly setOpen: (open: boolean) => void;
+  readonly openFileSearch: (context: CommandPaletteReturnContext) => void;
+  readonly initialContext: CommandPaletteReturnContext | undefined;
+}) {
+  const gt = useGT();
+  const composerHandleRef = useComposerHandleContext();
+
+  return (
+    <CommandDialogPopup
+      aria-label={props.mode === "files" ? gt`File picker` : gt`Command palette`}
+      className="overflow-hidden"
+      data-command-palette="true"
+      data-palette-mode={props.mode}
+      data-testid="command-palette"
+      finalFocus={() => {
+        if (restoreWorkspaceFocusFromPalette()) return false;
+        const returnFocus = getCommandPaletteReturnFocus();
+        if (returnFocus === false) return false;
+        const composer = composerHandleRef?.current;
+        // Behind the Settings modal the composer is inert and cannot take focus.
+        if (!composer || document.querySelector("[data-app-modal]")) return returnFocus;
+        composer.focusAtEnd();
+        return false;
+      }}
+      onBackdropPointerDown={() => {
+        props.setOpen(false);
+      }}
+    >
+      <CommandPalettePopupMountMarker />
+      {props.mode === "files" ? (
+        <ProjectFilePicker setOpen={props.setOpen} />
+      ) : (
+        <OpenCommandPaletteDialog
+          key={props.session}
+          openIntent={props.openIntent}
+          setOpen={props.setOpen}
+          openFileSearch={props.openFileSearch}
+          initialContext={props.initialContext}
+        />
+      )}
+    </CommandDialogPopup>
+  );
+}
+
+function OpenCommandPaletteDialog(props: {
+  readonly openIntent: CommandPaletteOpenIntent | null;
+  readonly setOpen: (open: boolean) => void;
+  readonly openFileSearch: (context: CommandPaletteReturnContext) => void;
+  readonly initialContext: CommandPaletteReturnContext | undefined;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  const router = useRouter();
+  const navigate = useNavigate();
+  const { openFileSearch, setOpen } = props;
+  const { environments } = useEnvironments();
+  const setEnvironmentPinned = useSetEnvironmentPinned();
+  const [workspaceFolder] = useState(() =>
+    props.openIntent?.kind === "change-workspace-folder" ? props.openIntent.target : null,
+  );
+  // Keyed by palette session: the intent and restored search only seed this
+  // mount, and closing must not change what the closing palette shows.
+  const [initialSearch] = useState(() => {
+    if (props.initialContext) return props.initialContext;
+    if (props.openIntent?.kind === "search") {
+      return { query: props.openIntent.query, linkedThreadSearch: props.openIntent };
+    }
+    if (workspaceFolder !== null) {
+      const owner = environments.find(
+        (environment) => environment.environmentId === workspaceFolder.thread.environmentId,
+      );
+      const path = getAddProjectInitialQuery(owner?.serverConfig?.settings.addProjectBaseDirectory);
+      return {
+        query: isExplicitRelativeProjectPath(path) ? "~/" : path,
+        linkedThreadSearch: null,
+      };
+    }
+    return { query: "", linkedThreadSearch: null };
+  });
+  const linkedThreadSearch = initialSearch.linkedThreadSearch;
+  // Rows were captured when the palette opened; drop any hidden since then.
+  const hiddenKeys = useHiddenThreadKeys();
+  const linkedEnvironmentId = linkedThreadSearch?.linkedThreads?.environmentId ?? null;
+  const hidingAnywhere = useAnyEnvironmentHiding();
+  const linkedThreadRefs = useEnvironmentThreadRefs(linkedEnvironmentId);
+  const [searchState, dispatchSearch] = useReducer(reduceCommandPaletteSearchState, null, () => {
+    const view = props.initialContext ? null : openIntentView(props.openIntent, messages);
+    return view
+      ? { query: "", views: [{ view, parentQuery: "" }] }
+      : createCommandPaletteSearchState(initialSearch.query);
+  });
+  const { query, views: viewStack } = searchState;
+  const viewGeneration = useRef(0);
+  const setQuery = (query: string) => dispatchSearch({ type: "query", query });
+  const deferredQuery = useDeferredValue(query);
+  const isActionsOnly = deferredQuery.startsWith(">");
+  const [highlightedItemValue, setHighlightedItemValue] = useState<string | null>(null);
+  const [interactedSearchQuery, setInteractedSearchQuery] = useState<string | null>(null);
+  const resultListRef = useRef<LegendListRef | null>(null);
+  // A pushed view drops the typed highlight until the user moves it again.
+  const highlightClearedRef = useRef(viewStack.length > 0);
+  // Entering or leaving browse mode remounts the input; carry the caret across it.
+  const remountSelectionRef = useRef<PendingInputSelection | null>(null);
+  function clearTypedHighlight(): void {
+    highlightClearedRef.current = true;
+    setHighlightedItemValue(null);
+  }
+  const clientSettings = useClientSettings(selectCommandPaletteClientSettings);
+  const boringSidebarEnabled = useClientSettings((settings) =>
+    settings.labsWarningAccepted ? settings.boringSidebarEnabled : null,
+  );
+  const moveWorkspace = useAtomCommand(projectEnvironment.moveThreadWorkspace, {
+    reportFailure: false,
+  });
+  const [workspaceFolderPending, setWorkspaceFolderPending] = useState(false);
+  const [workspaceFolderError, setWorkspaceFolderError] = useState<string | null>(null);
+  const workspaceFolderSubmitting = useRef(false);
+  const createProject = useAtomCommand(projectEnvironment.create, {
+    reportFailure: false,
+  });
+  const updateProject = useOrchestrationCommand(projectEnvironment.update, {
+    label: "project unarchive",
+  });
+  const { scratchEnvironmentId, scratchWorkspaceRootFor, startScratchThread } = useScratchProject();
+  const loadBrowsePath = useAtomQueryRunner(filesystemEnvironment.browse, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const settingsSearchItems = useCommandPaletteSettingsItems(deferredQuery.trim().length > 0);
+  const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread } =
+    useHandleNewThread();
+  const paletteRouteTarget = useThreadRouteTarget();
+  const projects = useProjects();
+  const referencePanelRef = activeThread
+    ? scopeThreadRef(activeThread.environmentId, activeThread.id)
+    : paletteRouteTarget?.kind === "draft" && activeDraftThread?.threadId
+      ? scopeThreadRef(activeDraftThread.environmentId, activeDraftThread.threadId)
+      : null;
+  const activeCopyThreadOrDraft =
+    activeThread ?? (paletteRouteTarget?.kind === "draft" ? activeDraftThread : null);
+  const activeCopyProject = activeCopyThreadOrDraft
+    ? projects.find(
+        (project) =>
+          project.environmentId === activeCopyThreadOrDraft.environmentId &&
+          project.id === activeCopyThreadOrDraft.projectId,
+      )
+    : undefined;
+  const activeThreadReferenceCopyTarget = useActiveCopyReferenceTarget({
+    panelRef: referencePanelRef,
+    workspaceRoot:
+      activeCopyThreadOrDraft?.worktreePath ?? activeCopyProject?.workspaceRoot ?? null,
+    thread: !activeThread
+      ? null
+      : {
+          threadRef: scopeThreadRef(activeThread.environmentId, activeThread.id),
+          title: activeThread.title,
+          pullRequests: activeThread.pullRequests,
+          linkedPullRequestUrl:
+            activeThread.linkedPullRequest?.url ?? activeThread.branchPullRequest?.url ?? null,
+        },
+  });
+  const copyActiveThreadReference = async () => {
+    if (activeThreadReferenceCopyTarget === null) return;
+    await copyActiveReference(activeThreadReferenceCopyTarget, { notifySuccess: true });
+  };
+  // The thread menu's Copy link, kept findable when the context-sensitive row copies something else.
+  const activeThreadLinkCopyTarget = activeThread
+    ? resolveActiveReferenceCopyTarget(
+        {
+          activeSurface: null,
+          thread: {
+            threadRef: scopeThreadRef(activeThread.environmentId, activeThread.id),
+            title: activeThread.title,
+          },
+          hostedAppUrl: appOrigin(),
+        },
+        messages,
+      )
+    : null;
+  // Exclude subagents, delegated tasks, side chats, workflow steps, and departed copies so opening a project lands on a top-level thread.
+  const threads = filterSearchableThreads(useVisibleThreadShells());
+  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const { changeThemeItem, changeAppearanceItem, themeEditorItem } = useCommandPaletteThemeItems();
+  const currentView = viewStack.at(-1)?.view ?? null;
+  const threadSearchQuery = currentView === null && !isActionsOnly ? deferredQuery : "";
+  const [previousThreadSearchQuery, setPreviousThreadSearchQuery] = useState(threadSearchQuery);
+  if (previousThreadSearchQuery !== threadSearchQuery) {
+    setPreviousThreadSearchQuery(threadSearchQuery);
+    if (interactedSearchQuery !== null) {
+      setInteractedSearchQuery(null);
+    }
+  }
+  const [browseGeneration, setBrowseGeneration] = useState(0);
+  const [browseNavigation] = useState(createBrowseNavigationCoordinator);
+  const [addProjectEnvironmentId, setAddProjectEnvironmentId] = useState<EnvironmentId | null>(
+    null,
+  );
+  const [isPickingProjectFolder, setIsPickingProjectFolder] = useState(false);
+  const [newProjectFlow, setNewProjectFlow] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly sourcesEnvironmentId: EnvironmentId | null;
+  } | null>(null);
+  const [isCreatingNewProject, setIsCreatingNewProject] = useState(false);
+  // State lags a render behind, so a repeated Enter could start a second create.
+  const newProjectSubmittingRef = useRef(false);
+  // "Add project" from a draft's project picker picks the new project for that draft.
+  const [addProjectDraftId] = useState(() =>
+    props.openIntent?.kind === "add-project" ? (props.openIntent.draftId ?? null) : null,
+  );
+  const captureProjectOpen = () => {
+    const draftId = addProjectDraftId;
+    const request = Symbol();
+    latestProjectOpen.set(draftId, request);
+    let draftProjectChanged = false;
+    const assignment =
+      draftId === null ? null : useComposerDraftStore.getState().getDraftSession(draftId);
+    // A draft can move away and back before this project is ready.
+    const unsubscribe =
+      draftId === null
+        ? undefined
+        : useComposerDraftStore.subscribe((state) => {
+            const draft = state.getDraftSession(draftId);
+            draftProjectChanged ||=
+              draft?.environmentId !== assignment?.environmentId ||
+              draft?.projectId !== assignment?.projectId;
+          });
+    return {
+      pathname: router.latestLocation.pathname,
+      claim: () => {
+        latestProjectOpen.set(draftId, request);
+      },
+      isCurrent: () => !draftProjectChanged && latestProjectOpen.get(draftId) === request,
+      [Symbol.dispose]: () => {
+        unsubscribe?.();
+        if (latestProjectOpen.get(draftId) === request) {
+          latestProjectOpen.delete(draftId);
+        }
+      },
+    };
+  };
+  const moveDraftToAddedProject = async (
+    project: EnvironmentProject,
+    pathnameAtSubmit: string,
+  ): Promise<boolean> => {
+    if (addProjectDraftId === null || !moveDraftToProject(addProjectDraftId, project)) {
+      return false;
+    }
+    if (router.latestLocation.pathname === pathnameAtSubmit) {
+      await navigate({ to: "/draft/$draftId", params: { draftId: addProjectDraftId } });
+    }
+    return true;
+  };
+  const openProjectNewThread = (projectRef: ScopedProjectRef) => {
+    const group =
+      addProjectDraftId === null
+        ? undefined
+        : useComposerDraftStore.getState().getDraftSession(addProjectDraftId)?.group;
+    return group ? handleNewThread(projectRef, { group }) : handleNewThread(projectRef);
+  };
+  const openSyncedProject = async (
+    projectRef: ScopedProjectRef,
+    project: EnvironmentProject | null,
+    projectOpen: ReturnType<typeof captureProjectOpen>,
+  ): Promise<void> => {
+    if (!projectOpen.isCurrent()) return;
+    if (project !== null && (await moveDraftToAddedProject(project, projectOpen.pathname))) return;
+    if (router.latestLocation.pathname === projectOpen.pathname) {
+      await openProjectNewThread(projectRef);
+    }
+  };
+  const openAddedProject = async (
+    projectRef: ScopedProjectRef,
+    created: Project,
+    projectOpen: ReturnType<typeof captureProjectOpen>,
+  ): Promise<void> => {
+    // Project defaults read the synced record, but a lagging shell must not strand the draft.
+    const project =
+      addProjectDraftId === null
+        ? null
+        : ((await waitForProject(projectRef, 3_000).catch(() => null)) ?? {
+            ...created,
+            environmentId: projectRef.environmentId,
+          });
+    await openSyncedProject(projectRef, project, projectOpen);
+  };
+  const createNewProject = useNewProject();
+  const folderPickGeneration = useRef(0);
+  const { environmentLabelById, projectEnvironmentLocationById } = useEnvironmentLookups();
+  const projectGroups = useSortedProjectGroups(environmentLabelById);
+  const contextualProjectRef = resolveThreadActionProjectRef({
+    activeDraftThread,
+    activeThread: activeThread ?? undefined,
+    defaultProjectRef,
+    handleNewThread,
+  });
+  const projectPickerEntries = buildSidebarProjectPickerEntries({
+    groups: pickableProjectGroups(projectGroups),
+    preferredProjectRef: contextualProjectRef,
+  });
+  const pickerProjects = projectPickerEntries.map(({ group, targetProject }) => ({
+    ...targetProject,
+    displayName: group.displayName,
+  }));
+  const projectGroupByTargetKey = new Map(
+    projectPickerEntries.map(({ group, targetProject }) => [
+      `${targetProject.environmentId}:${targetProject.id}`,
+      group,
+    ]),
+  );
+  const { canPinProjectGroup, toggleProjectGroupPin } = useProjectPin();
+  // A row's target record can change when another machine's copy loads, so the kept
+  // order follows the project group instead.
+  const rowOrderKey = (prefix: string) => (item: CommandPaletteActionItem) =>
+    projectGroupByTargetKey.get(item.value.slice(prefix.length + 1))?.projectKey ?? item.value;
+  const projectPin = (project: CommandPaletteProject) => {
+    const group = projectGroupByTargetKey.get(`${project.environmentId}:${project.id}`);
+    return group && canPinProjectGroup(group)
+      ? {
+          name: group.displayName,
+          pinned: group.pinned,
+          toggle: () => toggleProjectGroupPin(group),
+        }
+      : null;
+  };
+
+  const compareAddProjectEnvironmentBaseOrder = (
+    left: AddProjectEnvironmentOption,
+    right: AddProjectEnvironmentOption,
+  ) => {
+    if (left.isPrimary !== right.isPrimary) {
+      return left.isPrimary ? -1 : 1;
+    }
+    return (
+      left.label.localeCompare(right.label) ||
+      String(left.environmentId).localeCompare(String(right.environmentId))
+    );
+  };
+  const addProjectEnvironmentOptions = (() => {
+    const options = environments
+      .filter((environment) => canCreateProjectInEnvironment(environment.connection.phase))
+      .map((environment): AddProjectEnvironmentOption => {
+        const isPrimary = environment.entry.target._tag === "PrimaryConnectionTarget";
+        return {
+          environmentId: environment.environmentId,
+          label: resolveEnvironmentOptionLabel(
+            {
+              isPrimary,
+              environmentId: environment.environmentId,
+              runtimeLabel: environment.label,
+            },
+            messages,
+          ),
+          isPrimary,
+          pinned: environment.pinned,
+          machine: resolveEnvironmentMachineKind(environment.serverConfig),
+          isConnected: canCreateProjectInEnvironment(environment.connection.phase),
+          status: connectionStatusText(environment.connection, messages),
+        };
+      });
+
+    options.sort((left, right) => {
+      const leftPinned = left.pinned === true;
+      const rightPinned = right.pinned === true;
+      if (leftPinned !== rightPinned) {
+        return leftPinned ? -1 : 1;
+      }
+      return compareAddProjectEnvironmentBaseOrder(left, right);
+    });
+
+    return options;
+  })();
+  const defaultAddProjectEnvironmentId =
+    addProjectEnvironmentOptions
+      .filter((option) => option.isConnected)
+      .toSorted(compareAddProjectEnvironmentBaseOrder)[0]?.environmentId ?? null;
+  const browseEnvironmentId =
+    workspaceFolder?.thread.environmentId ??
+    addProjectEnvironmentId ??
+    defaultAddProjectEnvironmentId;
+  const canCreateProject = useEnvironmentScope(browseEnvironmentId, AuthOrchestrationOperateScope);
+  const browseEnvironment =
+    environments.find((environment) => environment.environmentId === browseEnvironmentId) ?? null;
+  const browseEnvironmentPlatform = getEnvironmentBrowsePlatform(
+    browseEnvironment?.serverConfig?.environment.platform.os,
+  );
+  const canBrowsePaths = browseEnvironmentId !== null && newProjectFlow === null;
+  const browsePath = getFilesystemBrowsePath(query, browseEnvironmentPlatform, canBrowsePaths);
+  const isBrowsing = browsePath.isBrowsing;
+  const browseDirectoryPath = browsePath.directoryPath;
+  const paletteMode = getCommandPaletteMode({ currentView, isBrowsing });
+  const getAddProjectInitialQueryForEnvironment = (environmentId: EnvironmentId | null): string => {
+    const environment = environments.find((candidate) => candidate.environmentId === environmentId);
+    return getAddProjectInitialQuery(environment?.serverConfig?.settings.addProjectBaseDirectory);
+  };
+
+  const { projectByKey } = useProjectLookups();
+
+  const activeThreadKey = activeThread
+    ? scopedThreadKey(scopeThreadRef(activeThread.environmentId, activeThread.id))
+    : null;
+  const previewPanelThreadRef = activeThread
+    ? scopeThreadRef(activeThread.environmentId, activeThread.id)
+    : activeDraftThread
+      ? scopeThreadRef(activeDraftThread.environmentId, activeDraftThread.threadId)
+      : null;
+  const hardwareThreadRef = activeThread ? previewPanelThreadRef : null;
+  const hardwareViews = useHardwareViews(
+    hardwareThreadRef?.threadId ?? null,
+    activeThread?.latestRun?.status ?? null,
+  );
+  const activeThreadPreviewOpen = useRightPanelStore(
+    (state) => selectActiveRightPanel(state.byThreadKey, previewPanelThreadRef) === "preview",
+  );
+  const supportsThreadFind =
+    environments.find((environment) => environment.environmentId === activeThread?.environmentId)
+      ?.serverConfig?.threadFind === true;
+  const currentProjectEnvironmentId =
+    activeThread?.environmentId ?? activeDraftThread?.environmentId ?? null;
+  const currentProjectId = activeThread?.projectId ?? activeDraftThread?.projectId ?? null;
+  const scratchTargetEnvironmentId = scratchEnvironmentId(currentProjectEnvironmentId);
+  const currentProject = resolveCommandPaletteProject(
+    projectByKey,
+    currentProjectEnvironmentId,
+    currentProjectId,
+  );
+  const currentProjectCwd = currentProject?.workspaceRoot ?? null;
+  const currentThreadActionItems = useCommandPaletteThreadActions({
+    threadRef: activeThread ? scopeThreadRef(activeThread.environmentId, activeThread.id) : null,
+    projectCwd: currentProjectCwd,
+  });
+  const currentProjectCwdForBrowse =
+    workspaceFolder === null &&
+    browseEnvironmentId &&
+    currentProjectEnvironmentId === browseEnvironmentId
+      ? currentProjectCwd
+      : null;
+  const getBrowseCwdForEnvironment = (environmentId: EnvironmentId | null): string | null =>
+    environmentId && currentProjectEnvironmentId === environmentId ? currentProjectCwd : null;
+  const relativePathNeedsActiveProject =
+    isExplicitRelativeProjectPath(query.trim()) && currentProjectCwdForBrowse === null;
+  const browseAccess = useFilesystemReadAccess(browseEnvironmentId, messages);
+  const hasBrowseTarget =
+    isBrowsing &&
+    browsePath.directoryPath.length > 0 &&
+    browseEnvironmentId !== null &&
+    !relativePathNeedsActiveProject;
+  const browseQuery = useEnvironmentQuery(
+    browseAccess.canReadFiles && hasBrowseTarget
+      ? filesystemEnvironment.browse({
+          environmentId: browseEnvironmentId,
+          input: {
+            partialPath: browsePath.directoryPath,
+            ...(currentProjectCwdForBrowse ? { cwd: currentProjectCwdForBrowse } : {}),
+          },
+        })
+      : null,
+  );
+  const browseResult = browseQuery.data;
+  const isBrowsePending = hasBrowseTarget && (browseAccess.isPending || browseQuery.isPending);
+  const browseAccessError =
+    hasBrowseTarget && !browseAccess.isPending && !browseAccess.canReadFiles
+      ? (browseAccess.error ?? gt`This connection cannot browse host folders.`)
+      : null;
+  const browseEntries = browseResult?.entries ?? EMPTY_BROWSE_ENTRIES;
+  const { visibleEntries: visibleBrowseEntries, exactEntry: exactBrowseEntry } =
+    filterFilesystemBrowseEntries(browseEntries, browsePath.filterQuery);
+
+  const prefetchBrowsePath = async (
+    partialPath: string,
+    environmentId: EnvironmentId | null = browseEnvironmentId,
+    cwd: string | null = currentProjectCwdForBrowse,
+  ): Promise<void> => {
+    if (!environmentId) {
+      return;
+    }
+    const environment = environments.find((candidate) => candidate.environmentId === environmentId);
+    if (
+      !readEnvironmentScope(environmentId, AuthFilesystemReadScope) ||
+      !canPreloadBrowsePath(environment?.connection.phase)
+    ) {
+      return;
+    }
+
+    await loadBrowsePath({
+      environmentId,
+      input: {
+        partialPath,
+        ...(cwd ? { cwd } : {}),
+      },
+    });
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- invalidates the browse navigation coordinator and in-flight folder picks when the palette session unmounts
+  useEffect(
+    () => () => {
+      browseNavigation.invalidate();
+      folderPickGeneration.current += 1;
+    },
+    [browseNavigation],
+  );
+
+  const openProjectFromSearch = async (project: (typeof projects)[number]) => {
+    await navigate({
+      to: "/projects/$environmentId/$projectId",
+      params: { environmentId: project.environmentId, projectId: project.id },
+    });
+  };
+
+  // Pinning from a row keeps rows in place while the palette is open.
+  const projectSearchItems = useOrderWhileOpen(
+    buildProjectSearchItems(
+      {
+        projects: pickerProjects,
+        projectGroupByTargetKey,
+        locationByEnvironmentId: projectEnvironmentLocationById,
+        runProject: openProjectFromSearch,
+        pin: projectPin,
+      },
+      messages,
+    ),
+    rowOrderKey("project"),
+    true,
+  );
+
+  const openingOrderThreadItems = useOrderWhileOpen(
+    (() => {
+      const isScratch = (project: CommandPaletteProject) =>
+        isScratchProject(project, scratchWorkspaceRootFor(project.environmentId));
+      const currentEntry =
+        currentProjectId === null
+          ? undefined
+          : projectPickerEntries.find((entry) => entry.isPreferred);
+      const projectItems = buildNewThreadInProjectItems({
+        projects: pickerProjects.filter((project) => !isScratch(project)),
+        currentProjectKey: currentEntry
+          ? `${currentEntry.targetProject.environmentId}:${currentEntry.targetProject.id}`
+          : null,
+        projectGroupByTargetKey,
+        locationByEnvironmentId: projectEnvironmentLocationById,
+        pin: projectPin,
+        runProject: async (project) => {
+          const group = projectGroupByTargetKey.get(`${project.environmentId}:${project.id}`);
+          const contextualProjectIsEligible =
+            contextualProjectRef !== null &&
+            group?.memberProjects.some(
+              (member) =>
+                member.environmentId === contextualProjectRef.environmentId &&
+                member.id === contextualProjectRef.projectId &&
+                isPickableProjectMember(member),
+            );
+          await handleNewThread(
+            contextualProjectIsEligible
+              ? contextualProjectRef
+              : scopeProjectRef(project.environmentId, project.id),
+          );
+        },
+      });
+      if (scratchTargetEnvironmentId === null) return projectItems;
+
+      const noProjectIndex = newThreadNoProjectIndex(
+        projectPickerEntries.map(({ group, targetProject, isPreferred }) => ({
+          isScratch: isScratchProject(
+            targetProject,
+            scratchWorkspaceRootFor(targetProject.environmentId),
+          ),
+          pinned: group.pinned,
+          isPreferred,
+        })),
+      );
+      return [
+        ...projectItems.slice(0, noProjectIndex),
+        {
+          kind: "action" as const,
+          value: NEW_THREAD_NO_PROJECT_VALUE,
+          searchTerms: ["no project", "without project", "none"],
+          title: gt`No project`,
+          icon: <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />,
+          shortcutCommand: "chat.newWithoutProject" as const,
+          run: () => startScratchThread(scratchTargetEnvironmentId),
+        },
+        ...projectItems.slice(noProjectIndex),
+      ];
+    })(),
+    rowOrderKey("new-thread-in"),
+    true,
+  );
+  // Root search suggestions copy these numbers; the picker renumbers its shown rows below.
+  const projectJumpItems = new Map(
+    enumerateCommandPaletteItems(
+      openingOrderThreadItems.filter((item) => item.value !== NEW_THREAD_NO_PROJECT_VALUE),
+    ).map((item) => [item.value, item] as const),
+  );
+  const projectThreadItems = openingOrderThreadItems.map(
+    (item) => projectJumpItems.get(item.value) ?? item,
+  );
+
+  const {
+    threadItems: allThreadItems,
+    threadMessageItems,
+    now: searchNow,
+    isSearchPending: isThreadSearchPending,
+    isSearchFailed: isThreadSearchFailed,
+  } = useCommandPaletteThreadItems({
+    activeThread: activeThread ?? null,
+    threadSearchQuery,
+    hasInteractedWithResults:
+      threadSearchQuery.length > 0 && interactedSearchQuery === threadSearchQuery,
+  });
+  // Recent means used recently: written in or opened, whichever is later. The
+  // open thread would always lead that list, so it is left out.
+  const activeThreadValue = activeThread
+    ? `thread:${activeThread.environmentId}:${activeThread.id}`
+    : null;
+  const recentThreadItems = allThreadItems
+    .filter((item) => item.value !== activeThreadValue)
+    .toSorted(
+      (left, right) =>
+        (right.threadSearch ? threadRecentUse(right.threadSearch) : 0) -
+        (left.threadSearch ? threadRecentUse(left.threadSearch) : 0),
+    )
+    .slice(0, RECENT_THREAD_LIMIT);
+
+  const pushPaletteView = useStableCallback((view: CommandPaletteView): void => {
+    viewGeneration.current += 1;
+    browseNavigation.invalidate();
+    dispatchSearch({ type: "push", view });
+    highlightClearedRef.current = true;
+    setHighlightedItemValue(null);
+  });
+
+  const popView = useStableCallback((): void => {
+    viewGeneration.current += 1;
+    browseNavigation.invalidate();
+    folderPickGeneration.current += 1;
+    setNewProjectFlow(null);
+    if (viewStack.length <= 1) {
+      setAddProjectEnvironmentId(null);
+    } else if (newProjectFlow?.sourcesEnvironmentId) {
+      setAddProjectEnvironmentId(newProjectFlow.sourcesEnvironmentId);
+    }
+    dispatchSearch({ type: "back" });
+    setHighlightedItemValue(null);
+  });
+
+  function handleQueryChange(nextQuery: string, source: EventTarget | null): void {
+    browseNavigation.invalidate();
+    clearTypedHighlight();
+    const resolvedQuery = canBrowsePaths ? resolvePastedPath(query, nextQuery) : nextQuery;
+    // A rewritten paste has no matching offsets, so its caret lands at the end.
+    if (
+      source instanceof HTMLInputElement &&
+      resolvedQuery === nextQuery &&
+      (canBrowsePaths && isFilesystemBrowseQuery(resolvedQuery, browseEnvironmentPlatform)) !==
+        isBrowsing
+    ) {
+      remountSelectionRef.current = {
+        value: resolvedQuery,
+        start: source.selectionStart,
+        end: source.selectionEnd,
+        direction: source.selectionDirection,
+      };
+    }
+    setQuery(resolvedQuery);
+    if (nextQuery === "" && currentView?.initialQuery) {
+      popView();
+    }
+  }
+
+  const startAddProjectBrowse = async (environmentId: EnvironmentId): Promise<void> => {
+    const initialQuery = getAddProjectInitialQueryForEnvironment(environmentId);
+    const initialBrowsePath = getBrowseDirectoryPath(initialQuery);
+    const browseCwd = getBrowseCwdForEnvironment(environmentId);
+    const view: CommandPaletteView = {
+      addonIcon: <FolderPlusIcon className={ADDON_ICON_CLASS} />,
+      groups: [],
+      initialQuery,
+    };
+
+    await browseNavigation.run(
+      () =>
+        initialBrowsePath.length > 0
+          ? prefetchBrowsePath(initialBrowsePath, environmentId, browseCwd)
+          : Promise.resolve(),
+      () => {
+        setAddProjectEnvironmentId(environmentId);
+        pushPaletteView(view);
+      },
+    );
+  };
+
+  const newProjectsRootFor = (environmentId: EnvironmentId | null): string | null =>
+    environments.find((environment) => environment.environmentId === environmentId)?.serverConfig
+      ?.newProjectsRoot ?? null;
+
+  const startNewProject = (
+    environmentId: EnvironmentId,
+    sourcesEnvironmentId: EnvironmentId | null,
+  ): void => {
+    setAddProjectEnvironmentId(environmentId);
+    setNewProjectFlow({ environmentId, sourcesEnvironmentId });
+    pushPaletteView({
+      addonIcon: <FolderGit2Icon className={ADDON_ICON_CLASS} />,
+      groups: [],
+    });
+  };
+
+  const buildAddProjectSourceGroups = (
+    environmentId: EnvironmentId,
+  ): CommandPaletteView["groups"] => {
+    const sourceItems: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> = [
+      {
+        kind: "action",
+        value: `action:add-project:${environmentId}:local`,
+        searchTerms: ["local", "folder", "directory", "browse"],
+        title: gt`Local folder`,
+        description: gt`Browse a folder on disk`,
+        icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
+        keepOpen: true,
+        run: async () => {
+          await startAddProjectBrowse(environmentId);
+        },
+      },
+    ];
+
+    if (newProjectsRootFor(environmentId) !== null) {
+      sourceItems.unshift({
+        kind: "action",
+        value: `action:add-project:${environmentId}:new`,
+        searchTerms: ["new project", "create", "empty", "repository", "git init"],
+        title: gt`New project`,
+        description: gt`Start a new Git repository from a name`,
+        icon: <FolderGit2Icon className={ITEM_ICON_CLASS} />,
+        keepOpen: true,
+        run: async () => {
+          startNewProject(environmentId, environmentId);
+        },
+      });
+    }
+
+    sourceItems.push({
+      kind: "action",
+      value: `action:add-project:${environmentId}:clone`,
+      searchTerms: ["clone", "remote", "repository", "repo", "git", "github", "url"],
+      title: gt`Clone from Git`,
+      description: gt`One of your GitHub repositories, or any Git address`,
+      icon: <GitBranchPlusIcon className={ITEM_ICON_CLASS} />,
+      run: async () => openCloneDialog(),
+    });
+
+    return [{ value: `sources:${environmentId}`, label: gt`Sources`, items: sourceItems }];
+  };
+
+  const startAddProjectSourceSelection = (environmentId: EnvironmentId): void => {
+    const environment = environments.find((candidate) => candidate.environmentId === environmentId);
+    if (!canCreateProjectInEnvironment(environment?.connection.phase)) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Environment unavailable`,
+          description: environment
+            ? gt`${{ environment: environment.label }} is not connected.`
+            : gt`The selected environment is not connected.`,
+        }),
+      );
+      return;
+    }
+    setAddProjectEnvironmentId(environmentId);
+    pushPaletteView({
+      addonIcon: <FolderPlusIcon className={ADDON_ICON_CLASS} />,
+      groups: buildAddProjectSourceGroups(environmentId),
+    });
+  };
+
+  const buildEnvironmentItem = (
+    option: AddProjectEnvironmentOption,
+    value: string,
+    run: (environmentId: EnvironmentId) => void,
+  ): CommandPaletteActionItem => ({
+    kind: "action",
+    value,
+    searchTerms: [option.label, option.environmentId, option.isPrimary ? "this device" : ""],
+    title: option.label,
+    description: option.isConnected
+      ? option.isPrimary
+        ? gt`This device`
+        : option.environmentId
+      : option.status,
+    disabled: !option.isConnected,
+    icon: <EnvironmentMachineIcon kind={option.machine} className={ITEM_ICON_CLASS} />,
+    pin: {
+      name: option.label,
+      pinned: option.pinned === true,
+      toggle: () => setEnvironmentPinned(option.environmentId, !option.pinned),
+    },
+    keepOpen: true,
+    run: async () => {
+      run(option.environmentId);
+    },
+  });
+  const orderedAddProjectEnvironmentOptions = useOrderWhileOpen(
+    addProjectEnvironmentOptions,
+    (option) => option.environmentId,
+    true,
+  );
+  const addProjectEnvironmentItems = orderedAddProjectEnvironmentOptions.map((option) =>
+    buildEnvironmentItem(
+      option,
+      `action:add-project:environment:${option.environmentId}`,
+      startAddProjectSourceSelection,
+    ),
+  );
+  const newProjectEnvironmentOptions = orderedAddProjectEnvironmentOptions.filter(
+    (option) => option.isConnected && newProjectsRootFor(option.environmentId) !== null,
+  );
+
+  const addProjectEnvironmentGroups = [
+    {
+      value: "environments",
+      label: gt`Environments`,
+      items: addProjectEnvironmentItems,
+    },
+  ];
+
+  const openConnectionSettings = () => {
+    setOpen(false);
+    void navigate({ to: "/settings/machines" });
+  };
+  const addProjectEntry = resolveAddProjectEntry(
+    addProjectEnvironmentOptions,
+    defaultAddProjectEnvironmentId,
+  );
+
+  const openAddProjectFlow = () => {
+    switch (addProjectEntry.kind) {
+      case "connect-environment":
+        openConnectionSettings();
+        return;
+      case "choose-environment":
+        pushPaletteView({
+          addonIcon: <FolderPlusIcon className={ADDON_ICON_CLASS} />,
+          groups: addProjectEnvironmentGroups,
+        });
+        return;
+      case "choose-source":
+        startAddProjectSourceSelection(addProjectEntry.environmentId);
+        return;
+    }
+  };
+
+  // The view an "Add project" intent opens to follows the environments as they
+  // connect, so it resolves here instead of being fixed when the palette opened.
+  const addProjectEntryGroups = (): ReadonlyArray<CommandPaletteGroup> => {
+    switch (addProjectEntry.kind) {
+      case "connect-environment":
+        return [
+          {
+            value: ADD_PROJECT_ENTRY_GROUP,
+            label: "",
+            items: [
+              {
+                kind: "action",
+                value: "action:add-project:connect-environment",
+                searchTerms: ["connect", "environment", "connection", "settings"],
+                title: gt`Connect an environment`,
+                description: gt`No connected environment can add a project`,
+                icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
+                keepOpen: true,
+                run: async () => {
+                  openConnectionSettings();
+                },
+              },
+            ],
+          },
+        ];
+      case "choose-environment":
+        return addProjectEnvironmentGroups;
+      case "choose-source":
+        return buildAddProjectSourceGroups(addProjectEntry.environmentId);
+    }
+  };
+
+  const openNewProjectFlow = () => {
+    const defaultOption = newProjectEnvironmentOptions.toSorted(
+      compareAddProjectEnvironmentBaseOrder,
+    )[0];
+    if (defaultOption) startNewProject(defaultOption.environmentId, null);
+  };
+
+  const actionItems: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> = [];
+
+  if (projects.length > 0) {
+    const activeProjectTitle =
+      projectPickerEntries.find((entry) => entry.isPreferred)?.group.displayName ??
+      currentProject?.title ??
+      null;
+
+    if (activeProjectTitle) {
+      actionItems.push({
+        kind: "action",
+        value: "action:new-thread",
+        searchTerms: ["new thread", "chat", "create", "draft"],
+        title: (
+          <T>
+            New thread in{" "}
+            <span className="font-semibold">
+              <Var>{activeProjectTitle}</Var>
+            </span>
+          </T>
+        ),
+        searchTitle: gt`New thread in ${{ project: activeProjectTitle }}`,
+        icon: <SquarePenIcon className={ITEM_ICON_CLASS} />,
+        shortcutCommand: "chat.newLocal",
+        run: async () => {
+          await startNewThreadFromContext({
+            activeDraftThread,
+            activeThread: activeThread ?? undefined,
+            defaultProjectRef,
+            handleNewThread,
+          });
+        },
+      });
+    }
+
+    actionItems.push({
+      kind: "submenu",
+      value: "action:new-thread-in",
+      searchTerms: ["new thread", "project", "pick", "choose", "select"],
+      title: gt`New thread in...`,
+      icon: <SquarePenIcon className={ITEM_ICON_CLASS} />,
+      addonIcon: <SquarePenIcon className={ADDON_ICON_CLASS} />,
+      groups: [{ value: NEW_THREAD_IN_GROUP, label: gt`Projects`, items: projectThreadItems }],
+    });
+  }
+
+  if (scratchTargetEnvironmentId !== null) {
+    actionItems.push({
+      kind: "action",
+      value: "action:new-thread-without-project",
+      searchTerms: ["new thread", "no project", "without project", "none", "chat"],
+      title: gt`New thread without a project`,
+      icon: <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />,
+      shortcutCommand: "chat.newWithoutProject",
+      run: () => startScratchThread(scratchTargetEnvironmentId),
+    });
+  }
+
+  if (activeThreadKey !== null && supportsThreadFind) {
+    actionItems.push({
+      kind: "action",
+      value: "find-current-thread",
+      title: gt`Find in current thread`,
+      searchTerms: ["find", "search", "messages", "plans"],
+      icon: <TextSearchIcon className={ITEM_ICON_CLASS} />,
+      shortcutCommand: "chat.find",
+      run: async () => {
+        openThreadFind(activeThreadKey);
+      },
+    });
+  }
+
+  if (activeThreadPreviewOpen && previewBridge) {
+    actionItems.push({
+      kind: "action",
+      value: "find-in-browser-page",
+      title: gt`Find on page in browser`,
+      searchTerms: ["find", "search", "browser", "preview", "page"],
+      icon: <TextSearchIcon className={ITEM_ICON_CLASS} />,
+      shortcutCommand: "preview.find",
+      run: async () => {
+        dispatchPreviewAction("find");
+      },
+    });
+  }
+
+  if (hardwareThreadRef !== null) {
+    for (const view of hardwareViews) {
+      const { label, icon: Icon } = HARDWARE_VIEW_META[view];
+      const name = messages(label);
+      actionItems.push({
+        kind: "action",
+        value: `action:open-${view}`,
+        title: gt`Open ${{ name }}`,
+        searchTerms: ["open", "view", "kicad", "hardware", view, name],
+        icon: <Icon className={ITEM_ICON_CLASS} />,
+        shortcutCommand: `hardware.${view}`,
+        run: async () => {
+          useRightPanelStore.getState().openHardware(hardwareThreadRef, view);
+        },
+      });
+    }
+  }
+
+  if (activeThreadReferenceCopyTarget !== null) {
+    actionItems.push({
+      kind: "action",
+      value: "action:copy-thread-reference",
+      searchTerms: [...activeThreadReferenceCopyTarget.paletteSearchTerms],
+      title: activeThreadReferenceCopyTarget.paletteTitle,
+      description: activeThreadReferenceCopyTarget.description,
+      icon: <LinkIcon className={ITEM_ICON_CLASS} />,
+      shortcutCommand: "thread.copyReference",
+      run: copyActiveThreadReference,
+    });
+  }
+
+  if (
+    activeThreadLinkCopyTarget !== null &&
+    activeThreadLinkCopyTarget.value !== activeThreadReferenceCopyTarget?.value
+  ) {
+    const target = activeThreadLinkCopyTarget;
+    actionItems.push({
+      kind: "action",
+      value: "action:copy-thread-link",
+      searchTerms: [...target.paletteSearchTerms],
+      title: target.paletteTitle,
+      description: target.description,
+      icon: <LinkIcon className={ITEM_ICON_CLASS} />,
+      run: () => copyActiveReference(target, { notifySuccess: true }),
+    });
+  }
+
+  actionItems.push(...currentThreadActionItems);
+
+  actionItems.push({
+    kind: "action",
+    value: "action:open-file-picker",
+    searchTerms: ["go to file", "open file", "file picker", "find file", "quick open"],
+    title: gt`Go to file`,
+    icon: <FileSearchIcon className={ITEM_ICON_CLASS} />,
+    keepOpen: true,
+    shortcutCommand: "filePicker.toggle",
+    run: async () => {
+      openFileSearch({ query, linkedThreadSearch });
+    },
+  });
+
+  if (newProjectEnvironmentOptions.length > 0) {
+    actionItems.push({
+      kind: "action",
+      value: "action:new-project",
+      searchTerms: ["new project", "create project", "empty", "repository", "repo", "git init"],
+      title: gt`New project`,
+      icon: <FolderGit2Icon className={ITEM_ICON_CLASS} />,
+      keepOpen: true,
+      run: async () => {
+        openNewProjectFlow();
+      },
+    });
+  }
+
+  const addProjectAction: CommandPaletteActionItem = {
+    kind: "action",
+    value: "action:add-project",
+    searchTerms: [
+      "add project",
+      "folder",
+      "directory",
+      "browse",
+      "clone",
+      "remote",
+      "repository",
+      "repo",
+      "git",
+      ...sourceControlClients.definitions.flatMap((definition) =>
+        definition.pickerLabel
+          .toLowerCase()
+          .split(/[^a-z0-9]+/u)
+          .filter(Boolean),
+      ),
+      "url",
+      "environment",
+    ],
+    title: gt`Add project`,
+    icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
+    keepOpen: true,
+    run: async () => {
+      openAddProjectFlow();
+    },
+  };
+  actionItems.push(addProjectAction);
+
+  actionItems.push(changeThemeItem);
+  actionItems.push(changeAppearanceItem);
+
+  actionItems.push(themeEditorItem);
+
+  if (boringSidebarEnabled !== null) {
+    actionItems.push({
+      kind: "action",
+      value: "action:toggle-boring-sidebar",
+      title: boringSidebarEnabled ? gt`Turn off boring sidebar` : gt`Turn on boring sidebar`,
+      searchTerms: [
+        "toggle boring sidebar",
+        "group by project",
+        "project folders",
+        gt`Boring sidebar (group by project)`,
+      ],
+      icon: <FolderIcon className={ITEM_ICON_CLASS} />,
+      run: () => updateClientSettings({ boringSidebarEnabled: !boringSidebarEnabled }),
+    });
+  }
+
+  for (const direction of [1, -1] as const) {
+    const title =
+      direction === 1 ? gt`Focus Next Workspace Area` : gt`Focus Previous Workspace Area`;
+    actionItems.push({
+      kind: "action",
+      value: `action:workspace-focus:${direction}`,
+      title,
+      searchTerms: [title, "accessibility", "navigation", "focus", "F6"],
+      icon: <MonitorIcon className={ITEM_ICON_CLASS} />,
+      shortcutCommand: direction === 1 ? "workspace.focusNext" : "workspace.focusPrevious",
+      run: async () => {
+        queueWorkspaceFocusFromPalette(direction);
+      },
+    });
+  }
+
+  actionItems.push({
+    kind: "action",
+    value: "action:settings",
+    searchTerms: ["settings", "preferences", "configuration", "keybindings"],
+    title: gt`Open settings`,
+    icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      await navigate({ to: "/settings" });
+    },
+  });
+  actionItems.push({
+    kind: "action",
+    value: "action:report",
+    searchTerms: ["report", "problem", "bug", "issue", "feedback", "suggest", "improve"],
+    title: gt`Report a problem or suggest a change`,
+    icon: <MessageSquareWarningIcon className={ITEM_ICON_CLASS} />,
+    run: async () => openReportDialog(),
+  });
+
+  // Every group, so an archived project's thread still opens its own settings.
+  const currentProjectGroup =
+    (contextualProjectRef
+      ? projectGroups.find((group) =>
+          group.memberProjectRefs.some(
+            (ref) =>
+              ref.environmentId === contextualProjectRef.environmentId &&
+              ref.projectId === contextualProjectRef.projectId,
+          ),
+        )
+      : null) ?? null;
+  if (currentProjectGroup && canPinProjectGroup(currentProjectGroup)) {
+    actionItems.push({
+      kind: "action",
+      value: "action:project-pin",
+      searchTerms: ["pin", "unpin", "project", "favorite"],
+      title: currentProjectGroup.pinned ? gt`Unpin project` : gt`Pin project`,
+      description: currentProjectGroup.displayName,
+      icon: currentProjectGroup.pinned ? (
+        <PinOffIcon className={ITEM_ICON_CLASS} />
+      ) : (
+        <PinIcon className={ITEM_ICON_CLASS} />
+      ),
+      run: async () => toggleProjectGroupPin(currentProjectGroup),
+    });
+  }
+  const contextualProjectGroup = currentProjectGroup ?? projectGroups[0] ?? null;
+  if (contextualProjectGroup) {
+    actionItems.push({
+      kind: "action",
+      value: "action:project-open",
+      searchTerms: ["project", "open", "goal", "boards", "home"],
+      title: gt`Open project`,
+      description: contextualProjectGroup.displayName,
+      icon: <FolderOpenIcon className={ITEM_ICON_CLASS} />,
+      run: async () => openProjectFromSearch(contextualProjectGroup),
+    });
+    actionItems.push({
+      kind: "action",
+      value: "action:swarm-new",
+      searchTerms: ["swarm", "agents", "group", "team", "together"],
+      title: gt`New swarm`,
+      description: contextualProjectGroup.displayName,
+      icon: <WaypointsIcon className={ITEM_ICON_CLASS} />,
+      run: async () => openNewSwarm(contextualProjectGroup.id),
+    });
+    actionItems.push({
+      kind: "action",
+      value: "action:project-settings",
+      searchTerms: ["project", "settings", "name", "icon", "color", "rename", "remove"],
+      title: gt`Edit project`,
+      description: contextualProjectGroup.displayName,
+      icon: <FolderIcon className={ITEM_ICON_CLASS} />,
+      run: async () => openProjectDialog(contextualProjectGroup.id),
+    });
+  }
+
+  const rootGroups = buildRootGroups({ actionItems, recentThreadItems }, messages);
+  const sourceSelectionViewValue =
+    addProjectEnvironmentId === null ? null : `sources:${addProjectEnvironmentId}`;
+  const activeGroups =
+    addProjectEnvironmentId !== null &&
+    currentView !== null &&
+    currentView.groups[0]?.value === sourceSelectionViewValue
+      ? buildAddProjectSourceGroups(addProjectEnvironmentId)
+      : currentView?.groups[0]?.value === ADD_PROJECT_ENTRY_GROUP
+        ? addProjectEntryGroups()
+        : currentView?.groups[0]?.value === "environments"
+          ? addProjectEnvironmentGroups
+          : currentView?.groups[0]?.value === NEW_THREAD_IN_GROUP
+            ? [
+                {
+                  value: NEW_THREAD_IN_GROUP,
+                  label: gt`Projects`,
+                  // Every project archived and no "No project" home leaves only adding one.
+                  items: projectThreadItems.length > 0 ? projectThreadItems : [addProjectAction],
+                },
+              ]
+            : currentView?.groups[0]?.value === "themes"
+              ? changeThemeItem.groups
+              : currentView?.groups[0]?.value === "appearance"
+                ? changeAppearanceItem.groups
+                : (currentView?.groups ?? rootGroups);
+
+  const isLinkedThreadSearch =
+    linkedThreadSearch?.linkedThreads !== undefined && deferredQuery === linkedThreadSearch.query;
+  const searchedGroups = filterCommandPaletteGroups(
+    {
+      activeGroups,
+      query: deferredQuery,
+      isInSubmenu: currentView !== null,
+      ...(deferredQuery.trim().length > 0
+        ? {
+            allOptions: {
+              rootGroups,
+              nestedItems: buildNestedSearchItems(actionItems, deferredQuery),
+            },
+          }
+        : {}),
+      projectSearchItems: projectSearchItems,
+      settingsSearchItems,
+      threadSearchItems:
+        isLinkedThreadSearch && linkedThreadSearch?.linkedThreads
+          ? buildLinkedThreadActionItems(
+              {
+                ...linkedThreadSearch.linkedThreads,
+                threads: visibleLinkedThreads(
+                  linkedThreadSearch.linkedThreads.threads,
+                  linkedThreadSearch.linkedThreads.environmentId,
+                  linkedThreadRefs,
+                  hiddenKeys,
+                  hidingAnywhere,
+                ),
+                query: linkedThreadSearch.query,
+                icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
+                runThread: async (thread) => {
+                  await navigate({
+                    to: "/$environmentId/$threadId",
+                    params: buildThreadRouteParams(scopeThreadRef(thread.environmentId, thread.id)),
+                  });
+                },
+              },
+              messages,
+            )
+          : allThreadItems,
+      threadMessageItems: isLinkedThreadSearch ? [] : threadMessageItems,
+      now: searchNow,
+    },
+    messages,
+  );
+  // Jump shortcuts number the project rows as shown, so a pin cannot move a number to another row.
+  const filteredGroups = searchedGroups.map((group) => {
+    if (group.value !== NEW_THREAD_IN_GROUP) return group;
+    const jumpItems = new Map(
+      enumerateCommandPaletteItems(
+        group.items.filter(
+          (item): item is CommandPaletteActionItem =>
+            item.kind === "action" &&
+            item.value !== NEW_THREAD_NO_PROJECT_VALUE &&
+            item.value !== addProjectAction.value,
+        ),
+      ).map((item) => [item.value, item] as const),
+    );
+    return { ...group, items: group.items.map((item) => jumpItems.get(item.value) ?? item) };
+  });
+
+  function captureProjectViewCurrent(): () => boolean {
+    const palette = useCommandPaletteStore.getState();
+    const view = viewGeneration.current;
+    return () => useCommandPaletteStore.getState() === palette && viewGeneration.current === view;
+  }
+
+  function captureProjectViewClose(): () => void {
+    const isCurrent = captureProjectViewCurrent();
+    return () => {
+      if (isCurrent()) setOpen(false);
+    };
+  }
+
+  type AddProjectInput = {
+    readonly environmentId: EnvironmentId;
+    readonly rawCwd: string;
+    readonly platform: string;
+    readonly currentProjectCwd: string | null;
+    /** A native or WSL picker returned this physical folder instead of typed text. */
+    readonly pathSource?: "typed" | "picked";
+  };
+  type AddProjectSubmission = {
+    readonly isCurrentView: () => boolean;
+    claimOpen: () => void;
+  };
+  // Submitting a folder whose add is still pending reuses that add; a second create
+  // would fail on the claimed folder and supersede the add that succeeds.
+  const addProjectSubmission = useRef<AddProjectSubmission | null>(null);
+  const pendingAddProjects = useRef(new Map<string, AddProjectSubmission>());
+  const handleAddProjectForEnvironment = async (
+    input: AddProjectInput,
+    closeProjectView = captureProjectViewClose(),
+  ) => {
+    // The trimmed path would name the folder's sibling and open or create the wrong project.
+    if (
+      input.pathSource === "picked" &&
+      isUnrepresentablePickedProjectPath(input.rawCwd, input.platform)
+    ) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Failed to add project`,
+          description: gt`This folder's name ends in whitespace, which project paths cannot keep. Rename the folder, then choose it again.`,
+        }),
+      );
+      return;
+    }
+
+    const key = `${input.environmentId}\0${resolveProjectPathForDispatch(
+      input.rawCwd,
+      input.currentProjectCwd,
+      input.platform,
+    )}`;
+    const pending = pendingAddProjects.current.get(key);
+    if (pending?.isCurrentView()) {
+      addProjectSubmission.current = pending;
+      pending.claimOpen();
+      return;
+    }
+    const submission: AddProjectSubmission = {
+      isCurrentView: captureProjectViewCurrent(),
+      claimOpen: () => {},
+    };
+    pendingAddProjects.current.set(key, submission);
+    addProjectSubmission.current = submission;
+    const isLatest = () => addProjectSubmission.current === submission;
+    try {
+      await addProjectForEnvironment(
+        input,
+        () => {
+          if (isLatest()) closeProjectView();
+        },
+        (claimOpen) => {
+          submission.claimOpen = claimOpen;
+        },
+      );
+    } finally {
+      if (pendingAddProjects.current.get(key) === submission) {
+        pendingAddProjects.current.delete(key);
+      }
+      if (isLatest()) addProjectSubmission.current = null;
+    }
+  };
+  const addProjectForEnvironment = async (
+    input: AddProjectInput,
+    closeProjectView: () => void,
+    onProjectOpen: (claim: () => void) => void,
+  ) => {
+    const environment = environments.find(
+      (candidate) => candidate.environmentId === input.environmentId,
+    );
+    if (!canCreateProjectInEnvironment(environment?.connection.phase)) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Environment unavailable`,
+          description: environment
+            ? gt`${{ environment: environment.label }} is not connected.`
+            : gt`The selected environment is not connected.`,
+        }),
+      );
+      return;
+    }
+    const rawCwd = input.rawCwd;
+
+    if (isUnsupportedWindowsProjectPath(rawCwd.trim(), input.platform)) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Failed to add project`,
+          description: gt`Windows-style paths are only supported on Windows.`,
+        }),
+      );
+      return;
+    }
+
+    if (isExplicitRelativeProjectPath(rawCwd.trim()) && !input.currentProjectCwd) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Failed to add project`,
+          description: gt`Relative paths require an active project.`,
+        }),
+      );
+      return;
+    }
+
+    const cwd = resolveProjectPathForDispatch(rawCwd, input.currentProjectCwd, input.platform);
+    if (cwd.length === 0) return;
+
+    const existing = findProjectByPath(
+      projects.filter((project) => project.environmentId === input.environmentId),
+      cwd,
+    );
+    if (existing) {
+      // Adding an archived project's folder again brings the project back.
+      if (existing.archivedAt != null) {
+        void updateProject({
+          environmentId: existing.environmentId,
+          input: { projectId: existing.id, archived: false },
+        }).then((result) =>
+          reportProjectFailure(gt`Failed to unarchive project`, result, messages),
+        );
+      }
+      if (await moveDraftToAddedProject(existing, router.latestLocation.pathname)) {
+        closeProjectView();
+        return;
+      }
+      const latestThread = getLatestThreadForProject(
+        threads.filter((thread) => thread.environmentId === existing.environmentId),
+        existing.id,
+        clientSettings.sidebarThreadSortOrder,
+      );
+      if (latestThread && latestThread.settledOverride !== "settled") {
+        await navigate({
+          to: "/$environmentId/$threadId",
+          params: buildThreadRouteParams(
+            scopeThreadRef(latestThread.environmentId, latestThread.id),
+          ),
+        });
+      } else {
+        const navigationResult = await settlePromise(() =>
+          openProjectNewThread(scopeProjectRef(existing.environmentId, existing.id)),
+        );
+        if (navigationResult._tag === "Failure") {
+          const error = squashAtomCommandFailure(navigationResult);
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              title: gt`Failed to open project`,
+              description: thrownErrorMessage(error, messages) ?? gt`An error occurred.`,
+            }),
+          );
+          return;
+        }
+      }
+      closeProjectView();
+      return;
+    }
+
+    if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Cannot add project`,
+          description: gt`This connection cannot add projects.`,
+        }),
+      );
+      return;
+    }
+    using projectOpen = captureProjectOpen();
+    onProjectOpen(projectOpen.claim);
+    const projectId = newProjectId();
+    const createResult = await createProject({
+      environmentId: input.environmentId,
+      input: {
+        projectId,
+        title: inferProjectTitleFromPath(cwd),
+        workspaceRoot: cwd,
+        createWorkspaceRootIfMissing: true,
+        defaultModelSelection: null,
+      },
+    });
+    if (createResult._tag === "Failure") {
+      if (!isAtomCommandInterrupted(createResult)) {
+        const error = squashAtomCommandFailure(createResult);
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: gt`Failed to add project`,
+            description: thrownErrorMessage(error, messages) ?? gt`An error occurred.`,
+          }),
+        );
+      }
+      return;
+    }
+
+    const navigationResult = await settlePromise(() =>
+      openAddedProject(
+        scopeProjectRef(input.environmentId, projectId),
+        createResult.value,
+        projectOpen,
+      ),
+    );
+    if (navigationResult._tag === "Failure") {
+      const error = squashAtomCommandFailure(navigationResult);
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Failed to add project`,
+          description: thrownErrorMessage(error, messages) ?? gt`An error occurred.`,
+        }),
+      );
+      return;
+    }
+    closeProjectView();
+  };
+
+  const submitBrowseFolder = async (
+    rawCwd: string,
+    closeProjectView?: () => void,
+    pathSource: "typed" | "picked" = "typed",
+  ) => {
+    if (!browseEnvironmentId) return;
+    if (workspaceFolder !== null) {
+      if (workspaceFolderSubmitting.current || !rawCwd.trim()) return;
+      const path = resolveProjectPathForDispatch(
+        rawCwd,
+        currentProjectCwdForBrowse,
+        browseEnvironmentPlatform,
+      );
+      if (path.length === 0) return;
+      const close = closeProjectView ?? captureProjectViewClose();
+      const isCurrent = captureProjectViewCurrent();
+      workspaceFolderSubmitting.current = true;
+      setWorkspaceFolderPending(true);
+      setWorkspaceFolderError(null);
+      const result = await moveWorkspace({
+        environmentId: workspaceFolder.thread.environmentId,
+        input: {
+          threadId: workspaceFolder.thread.threadId,
+          target: { type: workspaceFolder.mode, path },
+        },
+      });
+      workspaceFolderSubmitting.current = false;
+      setWorkspaceFolderPending(false);
+      if (result._tag === "Failure") {
+        const message =
+          thrownErrorMessage(squashAtomCommandFailure(result), messages) ??
+          gt`Could not change the workspace.`;
+        if (isCurrent()) {
+          setWorkspaceFolderError(message);
+        } else {
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              title: gt`Could not change the workspace.`,
+              description: message,
+            }),
+          );
+        }
+        return;
+      }
+      toastManager.add({
+        type: "success",
+        title:
+          workspaceFolder.mode === "project-directory"
+            ? gt`Project folder updated`
+            : gt`Thread workspace updated`,
+      });
+      close();
+      return;
+    }
+    await handleAddProjectForEnvironment(
+      {
+        environmentId: browseEnvironmentId,
+        rawCwd,
+        platform: browseEnvironmentPlatform,
+        currentProjectCwd: currentProjectCwdForBrowse,
+        pathSource,
+      },
+      closeProjectView,
+    );
+  };
+
+  const newProjectName = query.trim();
+  const canSubmitNewProject =
+    newProjectFlow !== null &&
+    newProjectName.length > 0 &&
+    !isCreatingNewProject &&
+    canCreateProjectInEnvironment(browseEnvironment?.connection.phase);
+
+  async function submitNewProject(): Promise<void> {
+    if (newProjectFlow === null || !canSubmitNewProject || newProjectSubmittingRef.current) {
+      return;
+    }
+    const closeProjectView = captureProjectViewClose();
+    using projectOpen = captureProjectOpen();
+    newProjectSubmittingRef.current = true;
+    setIsCreatingNewProject(true);
+    const created = await settlePromise(() =>
+      createNewProject(
+        {
+          environmentId: newProjectFlow.environmentId,
+          name: newProjectName,
+        },
+        (projectRef, project) => openSyncedProject(projectRef, project, projectOpen),
+      ),
+    );
+    newProjectSubmittingRef.current = false;
+    setIsCreatingNewProject(false);
+    if (created._tag === "Failure") throw squashAtomCommandFailure(created);
+    if (created.value) closeProjectView();
+  }
+
+  const browseTo = async (name: string): Promise<void> => {
+    const nextQuery = appendBrowsePathSegment(browsePath.directoryPath, name);
+    await browseNavigation.run(
+      () => prefetchBrowsePath(getBrowseDirectoryPath(nextQuery)),
+      () => {
+        setHighlightedItemValue(null);
+        setQuery(nextQuery);
+        setBrowseGeneration((generation) => generation + 1);
+      },
+    );
+  };
+
+  const browseUp = async (): Promise<void> => {
+    const parentPath = browsePath.parentPath;
+    if (parentPath === null) {
+      return;
+    }
+
+    await browseNavigation.run(
+      () => prefetchBrowsePath(parentPath),
+      () => {
+        setHighlightedItemValue(null);
+        setQuery(parentPath);
+        setBrowseGeneration((generation) => generation + 1);
+      },
+    );
+  };
+
+  const resolvedAddProjectPath = hasTrailingPathSeparator(query)
+    ? (browseResult?.parentPath ?? query.trim())
+    : (exactBrowseEntry?.fullPath ?? query.trim());
+
+  const canBrowseUp = !relativePathNeedsActiveProject && browsePath.canBrowseUp;
+
+  const browseGroups = buildBrowseGroups(
+    {
+      browseEntries: visibleBrowseEntries,
+      browseQuery: query,
+      canBrowseUp,
+      upIcon: <CornerLeftUpIcon className={ITEM_ICON_CLASS} />,
+      directoryIcon: <FolderIcon className={ITEM_ICON_CLASS} />,
+      browseUp,
+      browseTo,
+    },
+    messages,
+  );
+  const newProjectsRoot = newProjectFlow ? newProjectsRootFor(newProjectFlow.environmentId) : null;
+  const newProjectPathPreview =
+    newProjectsRoot === null ? null : getNewProjectPathPreview(newProjectsRoot, newProjectName);
+  const showExistingProjectSources = (environmentId: EnvironmentId) => {
+    const sourcesEnvironmentId = newProjectFlow?.sourcesEnvironmentId ?? null;
+    if (sourcesEnvironmentId === environmentId) {
+      popView();
+      return;
+    }
+    if (sourcesEnvironmentId !== null) {
+      dispatchSearch({ type: "back" });
+    }
+    popView();
+    startAddProjectSourceSelection(environmentId);
+  };
+  const switchNewProjectEnvironment = (environmentId: EnvironmentId) => {
+    setNewProjectFlow((flow) => (flow === null ? flow : { ...flow, environmentId }));
+    setAddProjectEnvironmentId(environmentId);
+  };
+  const selectedNewProjectEnvironment =
+    newProjectFlow === null
+      ? undefined
+      : newProjectEnvironmentOptions.find(
+          (option) => option.environmentId === newProjectFlow.environmentId,
+        );
+  const showNewProjectMachines =
+    newProjectFlow !== null &&
+    (newProjectEnvironmentOptions.length > 1 ||
+      (selectedNewProjectEnvironment === undefined && newProjectEnvironmentOptions.length > 0));
+  const newProjectEnvironmentLabel = showNewProjectMachines
+    ? (selectedNewProjectEnvironment?.label ??
+      environmentLabelById.get(newProjectFlow.environmentId) ??
+      null)
+    : null;
+  const newProjectMachineGroup: CommandPaletteView["groups"][number] | null =
+    !showNewProjectMachines || newProjectFlow === null
+      ? null
+      : {
+          value: "new-project-machines",
+          label: gt`Environments`,
+          items: newProjectEnvironmentOptions.map((option) => ({
+            ...buildEnvironmentItem(
+              option,
+              `new-project:environment:${option.environmentId}`,
+              switchNewProjectEnvironment,
+            ),
+            ...(isCreatingNewProject ? { disabled: true } : {}),
+            ...(option.environmentId === newProjectFlow.environmentId
+              ? {
+                  titleTrailingContent: (
+                    <CheckIcon className="ms-auto size-4 shrink-0 text-muted-foreground/70" />
+                  ),
+                }
+              : {}),
+          })),
+        };
+  const newProjectExistingGroup: CommandPaletteView["groups"][number] | null =
+    newProjectFlow === null
+      ? null
+      : {
+          value: "new-project-existing",
+          label: "",
+          items: [
+            {
+              kind: "action",
+              value: "new-project:existing",
+              searchTerms: [],
+              title: gt`Add existing project`,
+              description: gt`Open a folder or clone a repository`,
+              icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
+              titleTrailingContent: (
+                <ChevronRightIcon className="-me-0.5 ms-auto size-4 shrink-0 text-muted-foreground/70" />
+              ),
+              keepOpen: true,
+              run: async () => {
+                showExistingProjectSources(newProjectFlow.environmentId);
+              },
+            },
+          ],
+        };
+  let displayedGroups: CommandPaletteView["groups"] = filteredGroups;
+  if (newProjectFlow !== null) {
+    displayedGroups = [
+      ...(newProjectMachineGroup ? [newProjectMachineGroup] : []),
+      ...(newProjectExistingGroup ? [newProjectExistingGroup] : []),
+    ];
+  } else if (isBrowsing || workspaceFolder !== null) {
+    displayedGroups = isBrowsing && !relativePathNeedsActiveProject ? browseGroups : [];
+  }
+  const resultRows = buildCommandPaletteRows(displayedGroups);
+  const autoHighlightsFirstRow = !isBrowsing && newProjectFlow === null;
+
+  const inputPlaceholder =
+    workspaceFolder !== null
+      ? gt`Choose a workspace folder`
+      : newProjectFlow !== null
+        ? gt`Project name`
+        : getCommandPaletteInputPlaceholder(paletteMode, messages);
+  const isSubmenu = paletteMode === "submenu" || paletteMode === "submenu-browse";
+  const hasHighlightedBrowseItem = highlightedItemValue?.startsWith("browse:") ?? false;
+  const canSubmitBrowsePath =
+    isBrowsing &&
+    !relativePathNeedsActiveProject &&
+    canCreateProject &&
+    (workspaceFolder === null || (!workspaceFolderPending && query.trim().length > 0)) &&
+    canCreateProjectInEnvironment(browseEnvironment?.connection.phase);
+  const willCreateProjectPath =
+    workspaceFolder === null &&
+    canSubmitBrowsePath &&
+    !isBrowsePending &&
+    browseAccessError === null &&
+    query.trim().length > 0 &&
+    !hasHighlightedBrowseItem &&
+    (hasTrailingPathSeparator(query) ? !browseResult : exactBrowseEntry === null);
+  const useMetaForMod = isMacPlatform(navigator.platform);
+  const submitModifierLabel = useMetaForMod ? "\u2318" : "Ctrl";
+  const submitActionLabel =
+    workspaceFolder !== null ? gt`Use folder` : willCreateProjectPath ? gt`Create & Add` : gt`Add`;
+  const addShortcutLabel = hasHighlightedBrowseItem ? `${submitModifierLabel} Enter` : "Enter";
+  const hasHighlightedNewProjectItem = newProjectFlow !== null && highlightedItemValue !== null;
+  const createShortcutLabel = hasHighlightedNewProjectItem
+    ? `${submitModifierLabel} Enter`
+    : "Enter";
+  const fileManagerName = getLocalFileManagerName(navigator.platform, messages);
+  const canOpenProjectFromFileManager =
+    isBrowsing &&
+    browseEnvironmentId !== null &&
+    browseEnvironmentId === primaryEnvironmentId &&
+    hubIsOnThisComputer() &&
+    window.desktopBridge !== undefined;
+  const fileManagerInitialPath = (() => {
+    if (!canOpenProjectFromFileManager) {
+      return undefined;
+    }
+
+    const trimmedQuery = query.trim();
+    if (trimmedQuery.length === 0) {
+      return undefined;
+    }
+
+    const initialPath = hasTrailingPathSeparator(query)
+      ? (browseResult?.parentPath ?? trimmedQuery)
+      : browseDirectoryPath || trimmedQuery;
+
+    const resolvedPath = resolveProjectPathForDispatch(
+      initialPath,
+      currentProjectCwdForBrowse,
+      browseEnvironmentPlatform,
+    );
+    return resolvedPath.length > 0 ? resolvedPath : undefined;
+  })();
+
+  function isPrimaryModifierPressed(event: KeyboardEvent<HTMLInputElement>): boolean {
+    return useMetaForMod ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLInputElement>): void {
+    if (event.key === "Enter" && (event.nativeEvent.isComposing || event.keyCode === 229)) {
+      // Confirming an IME candidate must not submit a path or select a row.
+      (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
+      return;
+    }
+
+    const command = resolveShortcutCommand(event, keybindings, {
+      platform: navigator.platform,
+      context: { modelPickerOpen: false, editableFocus: true },
+    });
+    if (command === "thread.pin") {
+      const highlightedItem = findHighlightedCommandPaletteItem(
+        displayedGroups,
+        highlightedItemValue ??
+          (autoHighlightsFirstRow ? (resultRows.itemValues[0] ?? null) : null),
+      );
+      if (highlightedItem?.kind === "action" && highlightedItem.pin) {
+        event.preventDefault();
+        event.stopPropagation();
+        highlightedItem.pin.toggle();
+        return;
+      }
+    }
+    // Global new-thread handlers ignore shortcuts while the palette is open.
+    const isJump = threadJumpIndexFromCommand(command ?? "") !== null;
+    const isNewThread =
+      !event.nativeEvent.isComposing &&
+      event.keyCode !== 229 &&
+      (command === "chat.new" ||
+        command === "chat.newLocal" ||
+        command === "chat.newWithoutProject");
+    const matchingItem =
+      isJump || isNewThread
+        ? displayedGroups
+            .flatMap((group) => group.items)
+            .find((item) => item.shortcutCommand === command)
+        : undefined;
+    if (isJump || matchingItem) {
+      (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
+      event.preventDefault();
+      event.stopPropagation();
+      if (matchingItem) {
+        executeItem(matchingItem);
+      }
+      return;
+    }
+    if (command === "thread.copyReference") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (activeThreadReferenceCopyTarget === null) return;
+      setOpen(false);
+      void copyActiveThreadReference();
+      return;
+    }
+    // ChatView ignores shortcuts while the palette is open, so intercept find here.
+    if (command === "chat.find" && activeThreadKey !== null && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      if (supportsThreadFind) openThreadFind(activeThreadKey);
+      else
+        toastManager.add({
+          id: "thread-find-unavailable",
+          title: gt`Thread search is unavailable on this server.`,
+          description: gt`Update the server to enable it.`,
+        });
+      return;
+    }
+
+    if (
+      newProjectFlow !== null &&
+      event.key === "Enter" &&
+      (!hasHighlightedNewProjectItem || isPrimaryModifierPressed(event)) &&
+      // Enter that confirms an IME composition is part of typing the name.
+      !event.nativeEvent.isComposing &&
+      event.keyCode !== 229
+    ) {
+      // Base UI would otherwise also click the highlighted row.
+      (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
+      event.preventDefault();
+      void submitNewProject();
+      return;
+    }
+
+    const shouldSubmitBrowsePath =
+      canSubmitBrowsePath &&
+      event.key === "Enter" &&
+      (!hasHighlightedBrowseItem || isPrimaryModifierPressed(event));
+
+    if (shouldSubmitBrowsePath) {
+      event.preventDefault();
+      void submitBrowseFolder(resolvedAddProjectPath);
+      return;
+    }
+
+    if (event.shiftKey && (event.key === "Home" || event.key === "End")) {
+      // Base UI's list navigation would cancel these; they extend the text selection.
+      (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
+      return;
+    }
+
+    if (event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
+
+    if (
+      event.key === "Backspace" &&
+      query === "" &&
+      isSubmenu &&
+      !event.repeat &&
+      !event.nativeEvent.isComposing &&
+      event.keyCode !== 229
+    ) {
+      event.preventDefault();
+      popView();
+      return;
+    }
+
+    if (event.key === "Tab" && isBrowsing && !relativePathNeedsActiveProject) {
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+      const claimTab = () => {
+        (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
+        event.preventDefault();
+      };
+      if (highlightedItemValue === "browse:up") {
+        claimTab();
+        void browseUp();
+        return;
+      }
+      const highlightedEntry = visibleBrowseEntries.find(
+        (entry) => `browse:${entry.fullPath}` === highlightedItemValue,
+      );
+      const completion = highlightedEntry
+        ? { name: highlightedEntry.name, isComplete: true }
+        : getFilesystemBrowseTabCompletion(visibleBrowseEntries, browsePath.filterQuery);
+      if (completion?.isComplete) {
+        claimTab();
+        void browseTo(completion.name);
+      } else if (completion) {
+        claimTab();
+        setHighlightedItemValue(null);
+        setQuery(`${browsePath.directoryPath}${completion.name}`);
+      } else if (isBrowsePending) {
+        // Nothing to complete yet; keep Tab so a fast typist is not thrown out while entries load.
+        claimTab();
+      }
+      return;
+    }
+
+    const firstItemValue = autoHighlightsFirstRow ? resultRows.itemValues[0] : undefined;
+    if (
+      event.key === "ArrowDown" &&
+      highlightClearedRef.current &&
+      firstItemValue &&
+      !event.nativeEvent.isComposing
+    ) {
+      (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
+      event.preventDefault();
+      highlightClearedRef.current = false;
+      setHighlightedItemValue(firstItemValue);
+      if (threadSearchQuery.length > 0) {
+        setInteractedSearchQuery(threadSearchQuery);
+      }
+      scrollCommandPaletteRowIntoView(
+        resultListRef.current,
+        resultRows.rowIndexByItemIndex[0] ?? 0,
+        true,
+      );
+      return;
+    }
+
+    // Virtualization may unmount the highlighted row; handle Enter directly instead of Base UI's click.
+    if (event.key === "Enter" && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+      const highlightedItem = findHighlightedCommandPaletteItem(
+        displayedGroups,
+        highlightedItemValue ?? firstItemValue ?? null,
+      );
+      if (highlightedItem) {
+        (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
+        event.preventDefault();
+        event.stopPropagation();
+        executeItem(highlightedItem);
+      }
+    }
+  }
+
+  function executeItem(item: CommandPaletteActionItem | CommandPaletteSubmenuItem): void {
+    if (item.disabled) {
+      return;
+    }
+
+    if (item.kind === "submenu") {
+      pushPaletteView(item);
+      return;
+    }
+
+    if (!item.keepOpen) {
+      setOpen(false);
+    }
+
+    void item.run().catch((error: unknown) => {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Unable to run command`,
+          description: thrownErrorMessage(error, messages) ?? gt`An unexpected error occurred.`,
+        }),
+      );
+    });
+  }
+
+  const handleOpenProjectFromFileManager = async () => {
+    if (!canOpenProjectFromFileManager || isPickingProjectFolder) {
+      return;
+    }
+    const api = readLocalApi();
+    if (!api) {
+      return;
+    }
+
+    const closeProjectView = captureProjectViewClose();
+    const paletteAtPick = useCommandPaletteStore.getState();
+    const flowGeneration = folderPickGeneration.current;
+    const folderSelectionIsStale = () =>
+      workspaceFolder !== null &&
+      (useCommandPaletteStore.getState() !== paletteAtPick ||
+        folderPickGeneration.current !== flowGeneration);
+
+    setIsPickingProjectFolder(true);
+    let pickedPath: string | null = null;
+    try {
+      if (!folderSelectionIsStale()) {
+        pickedPath = await api.dialogs.pickFolder(
+          fileManagerInitialPath ? { initialPath: fileManagerInitialPath } : undefined,
+        );
+      }
+    } catch {
+      setIsPickingProjectFolder(false);
+      return;
+    }
+    setIsPickingProjectFolder(false);
+    if (!pickedPath || folderSelectionIsStale()) {
+      return;
+    }
+    await submitBrowseFolder(pickedPath, closeProjectView, "picked");
+  };
+
+  const submitButtonId = useId();
+  const browseSubmitLabel = canCreateProject
+    ? `${submitActionLabel} (${addShortcutLabel})`
+    : workspaceFolder !== null
+      ? gt`This connection cannot change threads.`
+      : gt`This connection cannot add projects.`;
+  const inputAccessory =
+    newProjectFlow !== null ? (
+      <CommandPaletteSubmitButton
+        id={submitButtonId}
+        label={isCreatingNewProject ? gt`Creating` : gt`Create`}
+        shortcutLabel={createShortcutLabel}
+        ariaLabel={gt`Create (${{ shortcut: createShortcutLabel }})`}
+        tooltip={gt`Create (${{ shortcut: createShortcutLabel }})`}
+        disabled={!canSubmitNewProject}
+        onSubmit={() => {
+          void submitNewProject();
+        }}
+      />
+    ) : isBrowsing ? (
+      <CommandPaletteSubmitButton
+        id={submitButtonId}
+        label={workspaceFolderPending ? gt`Saving…` : submitActionLabel}
+        shortcutLabel={addShortcutLabel}
+        ariaLabel={browseSubmitLabel}
+        tooltip={browseSubmitLabel}
+        disabled={
+          !canCreateProject ||
+          !canCreateProjectInEnvironment(browseEnvironment?.connection.phase) ||
+          relativePathNeedsActiveProject ||
+          (workspaceFolder !== null && !canSubmitBrowsePath)
+        }
+        onSubmit={() => {
+          if (relativePathNeedsActiveProject) {
+            return;
+          }
+          void submitBrowseFolder(resolvedAddProjectPath);
+        }}
+      />
+    ) : null;
+
+  const footerActionLabel =
+    newProjectFlow !== null
+      ? highlightedItemValue === null
+        ? gt`Create`
+        : gt`Select`
+      : !canSubmitBrowsePath || hasHighlightedBrowseItem
+        ? gt`Select`
+        : undefined;
+
+  const footerTrailing = canOpenProjectFromFileManager ? (
+    <CommandFooterAction
+      disabled={isPickingProjectFolder || workspaceFolderPending}
+      onClick={() => {
+        void handleOpenProjectFromFileManager();
+      }}
+    >
+      {gt`Open in ${{ app: fileManagerName }}`}
+    </CommandFooterAction>
+  ) : isThreadSearchPending && !isLinkedThreadSearch && !isBrowsing ? (
+    // In the footer, so the list keeps its height while message results may
+    // still arrive below it.
+    <span className="text-muted-foreground text-xs">
+      <T>Searching messages…</T>
+    </span>
+  ) : null;
+
+  return (
+    <CommandPaletteContent
+      key={`${viewStack.length}-${browseGeneration}-${isBrowsing}-${newProjectFlow ? "new-project" : "none"}`}
+      aria-label={gt`Command palette`}
+      autoHighlight={autoHighlightsFirstRow ? "always" : false}
+      footerActionLabel={footerActionLabel}
+      footerTrailing={footerTrailing}
+      inputAccessory={inputAccessory}
+      inputProps={{
+        className:
+          hasHighlightedNewProjectItem || workspaceFolder !== null
+            ? "*:data-[slot=autocomplete-input]:pe-38!"
+            : newProjectFlow !== null
+              ? "*:data-[slot=autocomplete-input]:pe-32!"
+              : isBrowsing
+                ? browseInputEndPaddingClass({
+                    willCreateProjectPath,
+                    hasHighlightedBrowseItem,
+                  })
+                : undefined,
+        placeholder: inputPlaceholder,
+        "aria-describedby": inputAccessory ? submitButtonId : undefined,
+        ...(isSubmenu
+          ? {
+              startAddon: (
+                <button
+                  type="button"
+                  className="flex cursor-pointer items-center"
+                  aria-label={gt`Back`}
+                  onClick={popView}
+                >
+                  <ArrowLeftIcon />
+                </button>
+              ),
+            }
+          : isBrowsing
+            ? { startAddon: workspaceFolder === null ? <FolderPlusIcon /> : <FolderIcon /> }
+            : {}),
+        onKeyDown: handleKeyDown,
+      }}
+      mode="none"
+      items={resultRows.itemValues}
+      virtualized
+      onItemHighlighted={(value, eventDetails) => {
+        if (eventDetails.reason === "none" && highlightClearedRef.current) return;
+        highlightClearedRef.current = false;
+        setHighlightedItemValue(typeof value === "string" ? value : null);
+        if (
+          (eventDetails.reason === "keyboard" || eventDetails.reason === "pointer") &&
+          threadSearchQuery.length > 0
+        ) {
+          setInteractedSearchQuery(threadSearchQuery);
+        }
+        const rowIndex = resultRows.rowIndexByItemIndex[eventDetails.index];
+        if (eventDetails.reason === "keyboard" && rowIndex !== undefined) {
+          scrollCommandPaletteRowIntoView(
+            resultListRef.current,
+            rowIndex,
+            eventDetails.index === 0,
+          );
+        }
+      }}
+      onValueChange={(nextQuery, { event }) => handleQueryChange(nextQuery, event.target)}
+      pendingSelectionRef={remountSelectionRef}
+      showBackHint={isSubmenu}
+      value={query}
+    >
+      {newProjectPathPreview !== null ? (
+        <NewProjectSummary
+          name={newProjectName}
+          pathPreview={newProjectPathPreview}
+          projectsRoot={newProjectsRoot}
+          environmentLabel={newProjectEnvironmentLabel}
+        />
+      ) : null}
+      {workspaceFolderError ? (
+        <div role="alert" className="px-4 py-3 text-sm text-destructive">
+          {workspaceFolderError}
+        </div>
+      ) : null}
+      {browseAccessError ? (
+        <div role="alert" className="px-4 py-3 text-sm text-muted-foreground">
+          {browseAccessError}
+        </div>
+      ) : isBrowsePending && browseResult === null ? (
+        <div role="status" className="px-4 py-3 text-sm text-muted-foreground">
+          <T>Loading folders...</T>
+        </div>
+      ) : null}
+      <CommandPaletteThreadQueryContext value={threadSearchQuery}>
+        <CommandPaletteVirtualizedResults
+          rows={resultRows.rows}
+          listRef={resultListRef}
+          highlightedItemValue={highlightedItemValue}
+          isActionsOnly={isActionsOnly}
+          keybindings={keybindings}
+          onExecuteItem={executeItem}
+          {...(relativePathNeedsActiveProject
+            ? { emptyStateMessage: gt`Relative paths require an active project.` }
+            : willCreateProjectPath
+              ? {
+                  emptyStateMessage: gt`Press Enter to create this folder and add it as a project.`,
+                }
+              : isThreadSearchPending
+                ? { emptyStateMessage: gt`Searching thread messages…` }
+                : isThreadSearchFailed
+                  ? { emptyStateMessage: gt`Couldn't search thread messages.` }
+                  : {})}
+        />
+      </CommandPaletteThreadQueryContext>
+    </CommandPaletteContent>
+  );
+}

@@ -200,7 +200,7 @@ async fn files_dir(hub: &Arc<Hub>, id: &Value, p: &Value) -> Value {
 }
 
 /// git.status, git.diff, git.revert, history.refs.
-struct GitRpc;
+pub(crate) struct GitRpc;
 impl RpcHandler for GitRpc {
     fn methods(&self) -> &'static [&'static str] { &["git.status", "git.diff", "git.revert", "history.refs", "git.act"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, _who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
@@ -402,7 +402,7 @@ mod boundary_tests {
         assert_eq!(std::fs::read_to_string(proj.join("sub/m.txt")).unwrap(), "bye");
         assert_eq!(call("files.op", json!({"thread":"ok","op":"duplicate","path":"sub/m.txt"})).await["result"]["path"], "sub/m copy.txt");
         assert_eq!(call("files.op", json!({"thread":"ok","op":"newfile","path":"sub/new.rs"})).await["result"]["path"], "sub/new.rs");
-        let g = call("files.git", json!({"thread":"ok"})).await; assert_eq!(g["ok"], true);
+        let g = call("files.git", json!({"thread":"ok"})).await; assert_eq!(g["ok"], true); assert_eq!(g["result"]["remote"], false, "nowhere to push to: {g}");
         assert_eq!(g["result"]["scope"]["label"], "Project", "the project's own folder, as the web's header names it: {g}");
         // the tree: a folder's rows as the listing has them, and every project file for the filter's search
         let t = call("files.tree", json!({"thread":"ok","path":"sub"})).await; let rows = t["result"]["rows"].as_array().unwrap();
@@ -513,7 +513,7 @@ async fn files_op(hub: &Arc<Hub>, id: &Value, method: &str, p: &Value) -> Value 
     }
 }
 
-/// `files.git {thread}` -> `{badges: {path: letter}, branch}`: the explorer's git badges (explore::badges); a folder that is not a
+/// `files.git {thread}` -> `{badges: {path: letter}, branch, remote}`: the explorer's git badges (explore::badges); a folder that is not a
 /// repository answers no badges.
 async fn files_git(hub: &Arc<Hub>, id: &Value, p: &Value) -> Value {
     let thread = p.get("thread").and_then(Value::as_str).unwrap_or("");
@@ -522,7 +522,7 @@ async fn files_git(hub: &Arc<Hub>, id: &Value, p: &Value) -> Value {
     // what the folder is called (the GPUI trail's first crumb, present/viewer.rs files_root_crumb): the web's header says the same
     let title = hub.model().await.threads.get(thread).map(|t| t.title.clone()).unwrap_or_default();
     let scope = crate::present::viewer::files_root_crumb(&cwd, &title);
-    if !git::is_repo(&cwd).await { return json!({"t":"reply","id":id,"ok":true,"result":{"badges":{},"repo":false,"root":cwd,"head":null,"thread":thread,"scope":scope}}) }
+    if !git::is_repo(&cwd).await { return json!({"t":"reply","id":id,"ok":true,"result":{"badges":{},"repo":false,"remote":false,"root":cwd,"head":null,"thread":thread,"scope":scope}}) }
     let r = git::run_ro_env(&cwd, &["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal"], &[("GIT_OPTIONAL_LOCKS", "0")]).await;
     if r.code != 0 { return json!({"t":"reply","id":id,"ok":false,"error":r.out.trim(),"result":{"text":r.out.trim(),"thread":thread}}) }
     // `path`: the editor's Diff also wants the file as the last commit has it (`head`, null for a file git does not hold)
@@ -531,8 +531,9 @@ async fn files_git(hub: &Arc<Hub>, id: &Value, p: &Value) -> Value {
     let head = if !rel.is_empty() && fm::files_safe(rel) && !rel.starts_with('-') && !ops::read_forbidden(rel) {
         match git::run_stdout_bytes(&cwd, &["show", &format!("HEAD:./{rel}")]).await { Ok(b) if !explore::is_binary(&b) && b.len() <= explore::MAX_EDIT => json!(String::from_utf8_lossy(&b)), _ => Value::Null }
     } else { Value::Null };
-    let b = git::run_ro(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
-    json!({"t":"reply","id":id,"ok":true,"result":{"badges":explore::badges(&r.out),"repo":true,"branch":b.out.trim(),"head":head,"path":rel,"root":cwd,"thread":thread,"scope":scope}})
+    let (b, remotes) = tokio::join!(git::run_ro(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"]), git::run_ro(&cwd, &["remote"]));
+    // `remote`: there is somewhere to push to, so an app offers Commit & push
+    json!({"t":"reply","id":id,"ok":true,"result":{"badges":explore::badges(&r.out),"repo":true,"remote":remotes.code == 0 && !remotes.out.trim().is_empty(),"branch":if b.code == 0 { b.out.trim() } else { "" },"head":head,"path":rel,"root":cwd,"thread":thread,"scope":scope}})
 }
 
 /// `files.tree {thread, path}` -> `{path, rows}`: a folder's rows exactly as the Files listing has them (present/viewer.rs `rows_of`: kind,

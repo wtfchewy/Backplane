@@ -1,0 +1,106 @@
+import { useAtomValue } from "@effect/atom-react";
+import { useMessages } from "gt-react";
+import { createContext, type ReactNode, useContext } from "react";
+
+import { environmentCatalog } from "../../connection/catalog";
+import { type EnvironmentPresentation, useEnvironments } from "../../state/environments";
+import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import { useSettingsProjectGroups } from "./useSettingsProjectGroups";
+import {
+  applyPendingScopedWrites,
+  pendingScopedWritesAtom,
+  resolveScopedSettingsTargets,
+  selectScopedSettingsEnvironments,
+} from "./scopedSettings";
+import { resolveSettingsScope, type SettingsScopeSearch } from "./settingsScope";
+import { selectSingleEnvironmentScope } from "./settingsScopeAxis";
+
+/** Backplane keeps project settings in the hub, so no member has a settings file of its own. */
+function memberProjectFiles(scope: ReturnType<typeof resolveSettingsScope>) {
+  const members = scope.kind === "project" || scope.kind === "checkout" ? scope.members : [];
+  return new Map(members.map((member) => [member.physicalProjectKey, null] as const));
+}
+
+function useResolvedSettingsScope(rawSearch: SettingsScopeSearch, singleEnvironment: boolean) {
+  const groups = useSettingsProjectGroups();
+  const catalogEntries = useAtomValue(environmentCatalog.catalogValueAtom).entries;
+  const { environments: orderedEnvironments } = useEnvironments();
+  const environmentById = new Map(
+    orderedEnvironments.map((environment) => [environment.environmentId, environment]),
+  );
+  // Keep implicit target resolution in catalog order so pinning only changes picker order.
+  const catalogOrderedEnvironments = [...catalogEntries.keys()]
+    .map((id) => environmentById.get(id))
+    .filter((environment): environment is EnvironmentPresentation => environment !== undefined);
+  const availableEnvironments =
+    catalogOrderedEnvironments.length === orderedEnvironments.length
+      ? catalogOrderedEnvironments
+      : orderedEnvironments;
+  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
+  const m = useMessages();
+  const search = singleEnvironment
+    ? selectSingleEnvironmentScope(
+        rawSearch,
+        resolveSettingsScope(rawSearch, groups, availableEnvironments, m),
+        availableEnvironments,
+        localEnvironmentId,
+      )
+    : rawSearch;
+  const scope = resolveSettingsScope(search, groups, availableEnvironments, m);
+  const projectFiles = memberProjectFiles(scope);
+  const pendingWrites = useAtomValue(pendingScopedWritesAtom);
+  const selected = selectScopedSettingsEnvironments(
+    scope,
+    availableEnvironments,
+    localEnvironmentId,
+  );
+  const targets = resolveScopedSettingsTargets(
+    scope,
+    applyPendingScopedWrites(selected.connectedEnvironments, pendingWrites),
+    projectFiles,
+  );
+  const target =
+    targets.find((candidate) => candidate.environmentId === selected.environment?.environmentId) ??
+    targets[0] ??
+    null;
+  return { scope, groups, search, ...selected, targets, target };
+}
+
+const SettingsScopeContext = createContext<
+  | (ReturnType<typeof useResolvedSettingsScope> & {
+      singleEnvironment: boolean;
+      deviceOnly: boolean;
+      search: SettingsScopeSearch;
+      selectScope: (next: SettingsScopeSearch) => void;
+    })
+  | null
+>(null);
+
+export function SettingsScopeProvider({
+  search,
+  onChange,
+  children,
+  singleEnvironment = false,
+  deviceOnly = false,
+}: {
+  singleEnvironment?: boolean;
+  /** The page hides the scope picker, so its client settings save for this device. */
+  deviceOnly?: boolean;
+  search: SettingsScopeSearch;
+  onChange: (next: SettingsScopeSearch) => void;
+  children: ReactNode;
+}) {
+  const resolved = useResolvedSettingsScope(search, singleEnvironment);
+  const value = { ...resolved, singleEnvironment, deviceOnly, selectScope: onChange };
+  return <SettingsScopeContext value={value}>{children}</SettingsScopeContext>;
+}
+
+export function useOptionalSettingsScope() {
+  return useContext(SettingsScopeContext);
+}
+
+export function useSettingsScope() {
+  const scope = useOptionalSettingsScope();
+  if (scope === null) throw new Error("Settings scope must be read inside SettingsScopeProvider.");
+  return scope;
+}

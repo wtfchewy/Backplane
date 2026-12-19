@@ -19,7 +19,9 @@ fn read(p: &str) -> String { std::fs::read_to_string(root().join(p)).unwrap_or_e
     }
 }
 #[test] fn no_workflow_or_release_script_turns_it_on_and_release_refuses_it() {
-    let mut files: Vec<_> = std::fs::read_dir(root().join(".github/workflows")).unwrap().flatten().map(|e| e.path()).collect();
+    // a checkout without CI (a private fork) has no .github/workflows: then only the release scripts are checked
+    let workflows = root().join(".github/workflows");
+    let mut files: Vec<_> = std::fs::read_dir(&workflows).into_iter().flatten().flatten().map(|e| e.path()).collect();
     files.extend(std::fs::read_dir(root().join("scripts")).unwrap().flatten().map(|e| e.path()).filter(|p| { let n = p.file_name().unwrap().to_string_lossy(); n.starts_with("release") || n.starts_with("land") || n == "main-build.sh" }));
     for f in &files {
         let t = std::fs::read_to_string(f).unwrap_or_default();
@@ -33,9 +35,11 @@ fn read(p: &str) -> String { std::fs::read_to_string(root().join(p)).unwrap_or_e
     let web_mark = ["bp-dev-profile-web", "-enabled"].concat();
     assert!(!read("web/dist/assets/app.js").contains(&web_mark), "the shipped web bundle has no profiler");
     assert!(read(".gitignore").lines().any(|l| l.trim() == "web/dist-dev-profile/"));
-    let rel = read(".github/workflows/release.yml");
-    assert!(rel.contains("scripts/check-no-dev-profile.sh \"native/host/target/release/backplane-hub") && rel.contains("native/gpui/target/release/backplane-gpui"), "release.yml scans the hub and the window");
-    assert!(read(".github/workflows/nightly.yml").contains("uses: ./.github/workflows/release.yml"), "nightly builds through release.yml, so its guard covers nightlies");
+    if workflows.exists() {
+        let rel = read(".github/workflows/release.yml");
+        assert!(rel.contains("scripts/check-no-dev-profile.sh \"native/host/target/release/backplane-hub") && rel.contains("native/gpui/target/release/backplane-gpui"), "release.yml scans the hub and the window");
+        assert!(read(".github/workflows/nightly.yml").contains("uses: ./.github/workflows/release.yml"), "nightly builds through release.yml, so its guard covers nightlies");
+    }
     assert!(read("scripts/check-no-dev-profile.sh").contains(&marker()));
 }
 fn has_marker(bytes: &[u8]) -> bool {

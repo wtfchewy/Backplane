@@ -46,14 +46,14 @@ pub const GROUPS: &[(&str, &[&str])] = &[
 ];
 /// Other names a page is found by in a client's search (`aka` on its menu row, one a line).
 const AKA: &[(&str, &[&str])] = &[
-    ("general", &["Appearance", "Theme", "Dark", "Light", "Font", "Font size", "Scale", "Text size", "Sidebar", "Thread list", "Tray", "System tray", "Menu bar", "Menu bar icon", "Threads", "Threads and git", "Git", "Worktrees", "Attachments", "Mouse", "Trackpad", "Zoom", "Pan", "Scroll", "Browser", "Start page", "Keyboard", "Shortcuts"]),
+    ("general", &["Appearance", "Theme", "Dark", "Light", "Font", "Font size", "Scale", "Text size", "Sidebar", "Thread list", "Tray", "System tray", "Menu bar", "Menu bar icon", "Threads", "Threads and git", "Git", "Worktrees", "Attachments", "Browser", "Start page", "Keyboard", "Shortcuts"]),
     ("accounts", &["AI providers", "Providers", "API keys", "API key", "Token", "Secret", "Secrets", "Credentials", "Usage", "Budget", "Limits", "Spend limit", "Cost cap", "Quota", "Usage reserve", "Ordering", "Buy it", "Order", "Prices", "Failover", "Fallback"]),
     ("enterprise", &["Cloud", "SSO", "Hubs", "Remote hub", "Sync", "Autolink", "Sign in"]),
     ("notifications", &["Time zone", "Webhook", "Quiet hours", "Do not disturb", "DND", "Sleep", "Mute", "Alerts", "Sound"]),
     ("agents", &["Writing", "Model", "Provider", "Thinking", "Titles and commit messages", "Permissions", "Approvals", "Grants", "MCP", "MCP servers", "Skills", "Custom skills", "SKILL.md", "Rules", "Task board", "Assistant", "Bots", "Executive Focus", "Chief of Staff", "Morning Brief", "End-of-Day Sweep", "Focus"]),
     ("voice", &["Ring", "Ring & recordings", "Pebble", "Dictation", "Microphone", "Mic", "Audio", "Speech", "Transcribe"]),
     ("machines", &["Devices", "Web UI", "Phone", "Pair a phone", "QR code", "Browser access", "Paired devices", "Shared files", "Web address", "Proxy", "LAN", "Network", "Tailscale", "Home"]),
-    ("editors", &["CAD", "Hardware", "KiCad", "FreeCAD", "SolidCraft", "Mech", "3D", "Viewer", "PCB", "Schematic", "Board", "EDA"]),
+    ("editors", &["CAD", "Hardware", "KiCad", "FreeCAD", "SolidCraft", "Mech", "3D", "Viewer", "PCB", "Schematic", "Board", "EDA", "Mouse", "Trackpad", "Zoom", "Pan", "Scroll"]),
     ("about", &["About and updates", "Updates", "Version", "Licences", "Privacy", "Telemetry", "Anonymous usage", "Setup", "Developer", "Import from 0.14", "First run", "Network", "Tailscale", "Proxy", "VPN", "Offline", "Firewall"]),
 ];
 fn aka(id: &str) -> String { AKA.iter().find(|(p, _)| *p == id).map_or(String::new(), |(_, a)| a.join("\n")) }
@@ -68,14 +68,14 @@ pub fn group_of(id: &str) -> &'static str { GROUPS.iter().find(|(_, ps)| ps.cont
 /// Map any legacy page id to its canonical 9-section slug so saved sessions, deep links, and palette shortcuts never break.
 pub fn canon(id: &str) -> &str {
     match id {
-        "appearance" | "threads" | "mouse" | "git" | "browser" => "general",
+        "appearance" | "threads" | "git" | "browser" => "general",
         "keys" | "usage" | "ordering" | "limits" | "providers" => "accounts",
         "hubs" => "enterprise",
         "timezone" => "notifications",
         "writing" | "mcp" | "skills" | "rules" | "permissions" => "agents",
         "ring" => "voice",
         "devices" | "web" | "home" => "machines",
-        "cad" | "hardware" => "editors",
+        "cad" | "hardware" | "mouse" => "editors",
         "setup" | "privacy" | "network" | "import" | "developer" => "about",
         o => o,
     }
@@ -1434,7 +1434,7 @@ fn usage(st: &State) -> Vec<Value> {
     };
     let b_s = bdg.map(crate::agents::budget::format_cap).unwrap_or_else(|| "off".into());
     let g_note = if q5.is_none() && qw.is_none() && bdg.is_none() {
-        "Quota stop: off · Task budget: off. Set thresholds in Settings > Threads and git to pause unattended runs before draining your plan.".to_string()
+        "Quota stop: off · Task budget: off. Set them under Limits & budgets to pause unattended runs before draining your plan.".to_string()
     } else {
         format!("Quota stop: {q_s} · Default task budget: {b_s}.")
     };
@@ -1563,8 +1563,6 @@ fn rows_of(st: &State, session: &Value, info: &Value, p: &str) -> Vec<Value> {
             r.push(adv(head("Threads & git")));
             r.extend(threads_adv(st).into_iter().map(adv));
             r.extend(git(st).into_iter().map(adv));
-            r.push(adv(head("Mouse & trackpad")));
-            r.extend(mouse_page(st).into_iter().map(adv));
             r
         }
         "accounts" => {
@@ -1622,16 +1620,25 @@ fn rows_of(st: &State, session: &Value, info: &Value, p: &str) -> Vec<Value> {
             }
             r
         }
-        "editors" => empty_says(cad(st, session, info)),
+        // the viewers' mouse is here, beside the programs that draw the same boards
+        "editors" => {
+            let mut r = empty_says(cad(st, session, info));
+            r.push(head("Mouse & trackpad"));
+            r.extend(mouse_page(st));
+            r
+        }
         "about" => {
             let mut r = updates(st, info);
             r.extend(about(info));
+            // the last setup screen sends people here for what they skipped: in plain sight until setup is finished
+            let finished = set(st, "onboard.done", "") == "1";
+            let setup = std::iter::once(head("Setup & migration")).chain(super::onboard::settings_rows(st, session, info, &super::onboard::Client::of(info), &super::onboard::home_dir())).collect::<Vec<_>>();
+            if !finished { r.extend(setup.iter().cloned()); }
             r.push(head("Privacy"));
             r.extend(privacy(st, info));
             r.push(adv(head("Network")));
             r.extend(net(info).into_iter().map(adv));
-            r.push(adv(head("Setup & migration")));
-            r.extend(super::onboard::settings_rows(st, session, info, &super::onboard::Client::of(info), &super::onboard::home_dir()).into_iter().map(adv));
+            if finished { r.extend(setup.into_iter().map(adv)); }
             r.extend(setup_rest(st, info).into_iter().map(adv));
             r
         }
@@ -3037,7 +3044,7 @@ mod tests {
         }
         let n = labels(&rows_of(&st, &none, &none, "notifications")); assert_eq!(&n[n.len() - 3..], ["Webhook", "Address", "Secret file"]);
         let g = rows_of(&st, &none, &none, "general");
-        assert!(g.iter().any(|x| x["label"] == "Zoom direction" && x["adv"] == true));
+        assert!(rows_of(&st, &none, &none, "editors").iter().any(|x| x["label"] == "Zoom direction"));
         assert!(g.iter().any(|x| x["label"] == "Push commits to the remote automatically" && x["adv"] == true));
         assert!(g.iter().any(|x| x["label"] == "Hub default theme" && x["adv"].is_null()));
         let a = labels(&rows_of(&st, &none, &none, "about"));

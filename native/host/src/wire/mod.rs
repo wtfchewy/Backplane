@@ -21,6 +21,13 @@ pub fn hello_body(version: &str, commit: &str, side_by_side: bool) -> Value {
     if let Some(m) = crate::import014::migrating() { v["migrating"] = m; }
     v
 }
+/// Which machine answers, for a phone that pairs or comes back on another network: its own id (a random one, kept in the home), name and system.
+pub async fn identify(hub: &Arc<Hub>, hello: &mut Value) {
+    // the bots are there a moment after the hub answers; until then the id is the one the home has, if any
+    let id = crate::bots::api::of(hub).map(|b| b.my_mid()).or_else(|| crate::bots::mesh::kept_mid(&hub.cfg.home));
+    if let Some(id) = id { hello["id"] = json!(id); }
+    hello["name"] = json!(crate::net::botnet::name().await); hello["os"] = json!(std::env::consts::OS);
+}
 /// The same fact in the hub info the views read (info values are text): `sideBySide` = "1" when on, no key when off.
 pub fn side_by_side_info_with(o: &mut serde_json::Map<String, Value>, on: bool) { if on { o.insert("sideBySide".into(), json!("1")); } }
 /// The view picture the client gets: `shown.sideBySide = true` (top level) on a copy that lets the person start a real agent; untouched otherwise
@@ -209,15 +216,22 @@ pub async fn http(hub: &Hub, mut s: TcpStream, mut req: Req) -> Result<()> {
             s.write_all(&out).await?; s.shutdown().await.ok(); return Ok(());
         }
     }
+    let app = if !matches!(req.route(), "/hello" | "/client/capabilities" | "/pair") && hub.http_for(req.route()).is_none() && hub.auth.allowed(&req) {
+        crate::net::webapp::sign_in(&req).or_else(|| crate::net::webapp::reply(&req))
+    } else { None };
     let out = match req.route() {
         "/hello" => {
-            let body = cbor::encode(&hello_body(&hub.cfg.version, &hub.cfg.commit, crate::copy::person_turn_allowed()));
-            response("200 OK", "application/cbor", "", &body)
+            let mut body = hello_body(&hub.cfg.version, &hub.cfg.commit, crate::copy::person_turn_allowed());
+            identify(&hub.arc(), &mut body).await;
+            if req.header("accept").contains("application/json") { response("200 OK", "application/json", "Cache-Control: no-store\r\n", serde_json::to_string(&body)?.as_bytes()) }
+            else { response("200 OK", "application/cbor", "", &cbor::encode(&body)) }
         }
         "/client/capabilities" => if hub.auth.paired_request(&req) {
             response("200 OK", "application/json", "Cache-Control: no-store\r\n", serde_json::to_string(&hub::capabilities())?.as_bytes())
         } else { response("401 Unauthorized", "text/plain", "Cache-Control: no-store\r\n", b"paired authentication required") },
         // the address typed into a browser, and a pairing link (`/pair#invite=...`, whose invite stays in the fragment, which never reaches the hub): a plain page, nothing secret, no credential
+        // the app, to whoever holds the hub's credential (net/webapp.rs)
+        _ if app.is_some() => app.unwrap_or_default(),
         "/" | "/pair" if req.method == "GET" || req.method == "HEAD" => {
             let body = landing_page(&crate::net::botnet::name().await, &hub.cfg.version);
             response_for("200 OK", "text/html; charset=utf-8", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n", if req.method == "HEAD" { b"" } else { body.as_bytes() })

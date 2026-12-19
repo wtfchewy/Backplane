@@ -12,6 +12,7 @@
 #[cfg(test)]
 mod copy_outs;
 pub mod alwayson;
+pub mod webapp;
 pub mod enterprise_autolink;
 pub mod enterprise_hub;
 pub mod botnet;

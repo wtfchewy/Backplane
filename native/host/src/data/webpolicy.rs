@@ -12,6 +12,8 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         "machines.setup.page" | "machines.setup.act" => MachineSetup,
         // a project's page asking for its first thread (`ensure`, data/ext.rs) makes one, as `thread.create` does
         "viewer.rail" if params["ensure"] == true => Activity,
+        // saving the goal from a project's page, as `/intent` does in a thread
+        "project.home" if params["op"] == "intent" => Activity,
         "thread.pick" => match params["action"].as_str() {
             Some("provider" | "model" | "effort" | "speed" | "runtime" | "interaction") => Activity,
             _ => Denied,
@@ -24,6 +26,7 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
             }
         }
         "ask.answer"
+        | "bot.create"
         | "bot.say"
         | "find"
         | "kicad.checks.focus"
@@ -43,6 +46,7 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "queue.act"
         | "review.comment"
         | "review.tick"
+        | "room.create"
         | "room.keep"
         | "room.post"
         | "room.post.delete"
@@ -134,6 +138,7 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "files.git"
         | "chats.list"
         | "history.list"
+        | "improvements.preview"
         | "improvements.project"
         | "improvements.projects"
         | "kicad.checks.fix"
@@ -190,7 +195,9 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "viewer.layout"
         | "viewer.probe"
         | "viewer.rail"
+        | "viewer.designs"
         | "viewer.refs"
+        | "viewer.state"
         | "voice.always"
         | "voice.page"
         | "voice.view"
@@ -212,6 +219,8 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "update.channel"
         | "update.check"
         | "update.now"
+        | "improvements.diagnostics"
+        | "file.link"
         | "update.status" => Denied,
         // Phone pane input. Native debugger attachment is outside this interface.
         "browser" => match params["op"].as_str() {
@@ -240,7 +249,9 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "machines.page"
         | "machines.page.act"
         | "onboard.act"
-        | "onboard.view" => Denied,
+        | "onboard.view"
+        | "settings.act"
+        | "settings.view" => Denied,
         // Displays or changes installed MCP service configuration.
         "mcp.page"
         | "mcp.page.act" => Denied,
@@ -251,7 +262,12 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         "order.buy"
         | "thread.buy" => Denied,
         // Commits and pushes the thread's work (the Diff header's Commit & push and PR): native apps only.
-        "viewer.git" => Denied,
+        "viewer.git"
+        | "project.push" => Denied,
+        // starts a program on the screen of the hub's machine
+        "kicad.open" => Denied,
+        // puts the folder's files back as they were, over what is there now
+        "thread.restore" => Denied,
         // The ring's recordings: listed and found (their words, where each went, the link that plays one), and heard again.
         "ring.list" => Passive,
         "ring.hear" => Activity,
@@ -271,7 +287,9 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         "star.nudge"
         | "star.offer"
         | "telemetry.notice"
-        | "telemetry.notice.act" => Denied,
+        | "telemetry.notice.act"
+        | "gitpush.notice"
+        | "gitpush.notice.act" => Denied,
         // Native voice configuration, including model installation and settings writes.
         "voice.page.act" => Denied,
         // Where the bots live is the person's to move from a paired machine or phone: a browser reads the presence and dismisses a notice, no more.
@@ -359,6 +377,7 @@ mod tests {
         assert_eq!(policy("ring.hear", &json!({"note":"n1","engine":"local"})), Policy::Activity);
         for m in ["ring.page", "ring.page.act", "ring.setup", "ring.send", "ring.get", "ring.search"] { assert_eq!(policy(m, &Value::Null), Policy::Denied, "{m}"); }
         assert_eq!(policy("project.home", &json!({"project":"p1"})), Policy::Passive);
+        assert_eq!(policy("project.home", &json!({"project":"p1","op":"intent","text":"# Goal"})), Policy::Activity);
         assert_eq!(policy("home.move.dismiss", &Value::Null), Policy::Activity);
         assert_eq!(policy("presence.get", &Value::Null), Policy::Passive);
         for m in ["bot.tasks.get", "approval.cards.get", "approval.grants.get", "bot.memory.conflicts", "prompt.second_machine.get"] { assert_eq!(policy(m, &Value::Null), Policy::Passive, "{m}"); }

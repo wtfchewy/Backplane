@@ -77,6 +77,9 @@ fn origin_matches_authority(origin_lower: &str, authority: &str, scheme: &str) -
     }
 }
 
+/// The routes a file link may name, with `/blob/<sha256>`.
+const FILE_ROUTES: [&str; 2] = ["/file", "/files/get"];
+
 pub struct Auth { root: String, devices: Vec<(String, bool)>, pairing: std::sync::OnceLock<std::sync::Arc<dyn crate::api::Pairing>> }
 impl Auth {
     pub fn load(home: &Path) -> Auth {
@@ -146,8 +149,29 @@ impl Auth {
         let d = digest(&secret);
         if self.devices.iter().any(|(h, revoked)| !*revoked && same(h, &d)) { secret } else { String::new() }
     }
-    /// Auth.allowed: browser rules, then a credential equal to the resolved token.
+    /// A link that opens one file and nothing else, for a view that cannot send a header (a phone's picture, video and PDF views): `target` with
+    /// `grant=<until>.<device>.<signature>` at its end. `device` is the paired device it is made for, whose revocation ends it; None for the hub token.
+    pub fn grant(&self, target: &str, device: Option<&str>, until: u64) -> Option<String> {
+        let route = target.split('?').next().unwrap_or("");
+        if !FILE_ROUTES.contains(&route) && !route.starts_with("/blob/") || target.contains('#') { return None }
+        let device = device.unwrap_or("");
+        let sign = self.grant_sign(target, device, until)?;
+        Some(format!("{target}{}grant={until}.{device}.{sign}", if target.contains('?') { '&' } else { '?' }))
+    }
+    fn grant_sign(&self, target: &str, device: &str, until: u64) -> Option<String> {
+        let key = if device.is_empty() { self.root.clone() } else { self.pairing.get()?.grant_key(device)? };
+        (!key.is_empty()).then(|| hex::encode(crate::net::owner::hmac_sha256(key.as_bytes(), format!("file\n{until}\n{device}\n{target}").as_bytes())))
+    }
+    /// The request is a link `grant` made, unchanged and in time.
+    fn granted(&self, r: &Req, now: u64) -> bool {
+        let Some(at) = r.target.rfind("grant=").filter(|at| *at > 0 && matches!(r.target.as_bytes()[at - 1], b'?' | b'&')) else { return false };
+        let mut parts = r.target[at + 6..].splitn(3, '.');
+        let (Some(until), Some(device), Some(_)) = (parts.next().and_then(|u| u.parse::<u64>().ok()), parts.next(), parts.next()) else { return false };
+        matches!(r.method.as_str(), "GET" | "HEAD") && now < until && self.grant(&r.target[..at - 1], Some(device), until).is_some_and(|made| same(&made, &r.target))
+    }
+    /// Auth.allowed: browser rules, then a credential equal to the resolved token, or a link to one file (`grant`).
     pub fn allowed(&self, r: &Req) -> bool {
+        if Self::browser(r) && self.granted(r, crate::hub::now_ms()) { return true }
         let t = self.resolve(r);
         Self::browser(r) && !t.is_empty() && (same(r.header("authorization"), &format!("Bearer {t}")) || same(&r.param("token"), &t) || same(&Self::cookie(r), &t))
     }
@@ -183,6 +207,32 @@ mod tests {
         assert!(a.allowed(&req("/ws?token=tok123", &[]))); assert!(a.allowed(&req("/ws", &[("Authorization", "Bearer tok123")])));
         assert!(a.allowed(&req("/ws", &[("Cookie", "x=1; bp_token=tok123")])));
         assert!(!a.allowed(&req("/ws?token=nope", &[]))); assert!(!a.allowed(&req("/ws", &[])));
+    }
+    #[test] fn a_file_link_opens_its_file_only() {
+        struct Phones(std::sync::atomic::AtomicBool);
+        impl crate::api::Pairing for Phones {
+            fn holds(&self, _: &str) -> bool { false }
+            fn resolve(&self, _: &str, _: u64, _: &str) -> String { String::new() }
+            fn active(&self, _: u64) -> bool { true }
+            fn forget(&self, _: u64) {}
+            fn grant_key(&self, d: &str) -> Option<String> { (d == "d1" && self.0.load(std::sync::atomic::Ordering::Relaxed)).then(|| "key".into()) }
+        }
+        let phones = std::sync::Arc::new(Phones(true.into()));
+        let a = Auth::with_root("secret"); a.set_pairing(phones.clone());
+        let later = crate::hub::now_ms() + 60_000;
+        for (target, device) in [("/files/get?thread=t1&path=a.png", Some("d1")), ("/file?path=%2Fa", None), ("/blob/ab", Some("d1"))] {
+            let link = a.grant(target, device, later).unwrap();
+            assert!(a.allowed(&req(&link, &[])), "{link}");
+            assert!(!a.allowed(&req(&link.replace("a.png", "b.png").replace("%2Fa", "%2Fb").replace("/blob/ab", "/blob/ac"), &[])), "another file");
+            assert!(!a.allowed(&req(&format!("{link}&path=b"), &[])), "more after it");
+            assert!(!a.allowed(&req(&link.replace(&later.to_string(), &(later + 1).to_string()), &[])), "a longer life");
+            assert!(!a.allowed(&Req::new("POST", &link, vec![])), "reads only");
+            assert!(!a.allowed(&req(&a.grant(target, device, 1).unwrap(), &[])), "over");
+        }
+        assert!(a.grant("/ws?data=1", None, later).is_none() && a.grant("/attach?thread=t1", None, later).is_none(), "files only");
+        let link = a.grant("/blob/ab", Some("d1"), later).unwrap();
+        phones.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!a.allowed(&req(&link, &[])), "its device was revoked");
     }
     #[test] fn an_empty_token_admits_nobody() { let a = Auth::with_root(""); assert!(!a.allowed(&req("/ws?token=", &[]))); assert!(!a.allowed(&req("/ws", &[]))); }
     #[test] fn browser_rules() {

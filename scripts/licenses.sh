@@ -27,25 +27,22 @@ pw=$root/tools/browser/node_modules/playwright-core
 put playwright-core "$pw/LICENSE" "$pw/NOTICE" "$pw/ThirdPartyNotices.txt"
 put step2glb "$src/step2glb/NOTICE.md" "$src/step2glb/LICENSE_LGPL_21.txt" "$src/step2glb/OCCT_LGPL_EXCEPTION.txt"   # OpenCascade, linked statically
 
-# CEF (every platform's client embeds it): CEF's licence, and Chromium's credits from the distribution the build used (the cef crate's OUT_DIR,
-# else the copy cef-dll-sys put beside the binary)
-case "$t" in linux-*|darwin-*|windows-*)
-  # GPUI_RELEASE: where the client was built (default native/gpui/target/release)
-  rel=${GPUI_RELEASE:-$root/native/gpui/target/release}
-  credits=$(find "$rel/build" -path '*cef-dll-sys*' -name CREDITS.html 2>/dev/null | head -1 || true)
-  [ -n "$credits" ] || credits=$rel/CREDITS.html
-  put cef "$src/cef/LICENSE.txt" "$credits" ;;
-esac
+# the app (ui/): T3 Code, which it comes from, and the packages bundled into it, listed by its own build (ui/scripts/lib/third-party-licenses.ts)
+put ui "$root/ui/LICENSE" "$root/ui/NOTICE.md" "$root/ui/apps/web/dist/third-party-licenses.json"
+# Electron and the Chromium in it, from the distribution the desktop app is packaged from. A package folder without the desktop app (a hub alone) has none.
+if [ -e "$pkg/backplane-gpui" ] || [ -e "$pkg/backplane-gpui.exe" ]; then
+  e=$root/ui/apps/desktop/node_modules/electron/dist
+  put electron "$e/LICENSE" "$e/LICENSES.chromium.html"
+fi
 
 put silero-vad "$src/silero-vad/LICENSE"
 put voice-engine "$src/voice-engine/NOTICE.md" "$src/voice-engine/sherpa-onnx-LICENSE" "$src/voice-engine/onnxruntime-LICENSE" "$src/voice-engine/CC-BY-4.0.txt"
 put fonts "$root/assets/fonts/jetbrains-mono/OFL.txt" "$root/assets/fonts/SPLEEN-LICENSE"
-put fonts/noto-sans-cjk-jp "$root/assets/fonts/noto-sans-cjk-jp/OFL.txt" "$root/assets/fonts/noto-sans-cjk-jp/SOURCE.txt"   # compiled into the Linux client only; shipped everywhere, it is small
+put fonts/noto-sans-cjk-jp "$root/assets/fonts/noto-sans-cjk-jp/OFL.txt" "$root/assets/fonts/noto-sans-cjk-jp/SOURCE.txt"
 put fonts/strokefont-cjk "$root/native/host/src/kicad/strokefont_cjk.LICENSE"   # KiCad newstroke's CJK ideographs, compiled into the hub
 put icons "$src/icons/lucide-LICENSE"; cp "$root/assets/providers/NOTICE.md" "$L/icons/simple-icons.md"
-put gpui "$root/native/gpui/vendor/gpui/LICENSE-APACHE" "$root/native/gpui/vendor/gpui/PATCH.md"
 put altiumsharp "$src/altiumsharp/LICENSE" "$src/altiumsharp/NOTICE.md"   # ported into the hub's Altium writer (altium/write/pcblib.rs)
 
 if [ "${LICENSES_NO_RUST:-}" = 1 ]; then echo "licenses: no Rust notices (LICENSES_NO_RUST=1)" >&2
-else put rust "$rust/hub.txt" "$rust/client.txt" "$rust/guard.txt" "$rust/voice.txt"; fi
+else put rust "$rust/hub.txt" "$rust/guard.txt" "$rust/voice.txt"; fi
 echo "licenses: $(find "$L" -type f | wc -l | tr -d ' ') files in ${L#$root/}"

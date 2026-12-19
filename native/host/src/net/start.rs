@@ -10,6 +10,11 @@ impl Pairing for Registry {
     fn resolve(&self, token: &str, client: u64, route: &str) -> String { Registry::resolve(self, token, client, route) }
     fn active(&self, client: u64) -> bool { Registry::active(self, client) }
     fn forget(&self, client: u64) { Registry::forget(self, client) }
+    fn device_of(&self, client: u64) -> Option<String> { Registry::device_of(self, client) }
+    fn grant_key(&self, device: &str) -> Option<String> {
+        if !self.device_ids().iter().any(|id| id == device) { return None }
+        self.device_keys().into_iter().find(|(id, hash)| id == device && !hash.is_empty()).map(|(_, hash)| hash)
+    }
 }
 /// The routes plus the hub, for the one thing a revoke asks of it: removing the link a machine invite made.
 pub struct Wired { routes: Arc<AuthRoutes>, hub: std::sync::Weak<Hub> }

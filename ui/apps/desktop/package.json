@@ -1,0 +1,27 @@
+{
+  "name": "@backplane/desktop",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The desktop app: a window on the hub, which serves the app itself.",
+  "type": "module",
+  "main": "dist-electron/main.cjs",
+  "scripts": {
+    "build": "vp pack",
+    "start": "vp pack && node scripts/start.mjs",
+    "package": "vp pack && node scripts/package.mjs",
+    "test": "vp test run --passWithNoTests",
+    "i18n:generate": "gt generate"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@electron/packager": "^19.0.0",
+    "@t3tools/client-runtime": "workspace:*",
+    "@t3tools/contracts": "workspace:*",
+    "@types/node": "catalog:",
+    "electron": "44.12.2",
+    "gt": "12.0.0-samsara.21",
+    "gt-i18n": "12.0.0-samsara.21",
+    "vite-plus": "catalog:"
+  },
+  "productName": "Backplane"
+}

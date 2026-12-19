@@ -377,7 +377,7 @@ pub fn bot_private(id: &str, role: &str, text: &str) -> bool {
 pub fn quiet_act(role: &str, akind: &str, text: &str) -> bool {
     if akind == "ride" && role == "info" { return text.starts_with("Delivered ") }
     if akind != "git" || role != "info" { return false }
-    if snap_line(text).is_some() || text.starts_with("Made this folder a git repository") || text.starts_with("The snapshot of this project is taking more than") { return true }
+    if snap_line(text).is_some() || text.starts_with("Made this folder a git repository") || text.starts_with("code worktree ") || text.starts_with("The snapshot of this project is taking more than") { return true }
     (text.starts_with("Committed ") || text.starts_with("Recorded ")) && text.contains(" design file") && !text.contains("not pushed")
 }
 /// What the timeline shows of the activities: quiet ones (`quiet_act`) left out, and a warning that says word for word what the last warning of its
@@ -2245,7 +2245,7 @@ mod tests {
         assert_eq!(snap_line(snap_old).map(|s| (s.turn, s.commit)), Some((0, "0bac077".into())), "a line from before it named its turn");
         assert_eq!(snap_line(clean).map(|s| (s.turn, s.commit)), Some((3, "1234abc".into())));
         // (what Snap::line writes is what snap_line reads: files/snapshot.rs `snap_lines_read_back`)
-        for x in [snap_new, snap_old, clean, "Committed 2 design files to main as abc1234: boards/a/a.kicad_pcb, boards/a/a.kicad_sch", "Recorded 1 design file on refs/backplane/design as abc1234 (your branch is untouched; commit when you choose): a.kicad_pcb",
+        for x in [snap_new, snap_old, clean, "code worktree /w/a (14 design files left in the main checkout, where this thread edits them)", "Committed 2 design files to main as abc1234: boards/a/a.kicad_pcb, boards/a/a.kicad_sch", "Recorded 1 design file on refs/backplane/design as abc1234 (your branch is untouched; commit when you choose): a.kicad_pcb",
             "Made this folder a git repository and committed the work already in it as abc1234 (\"Backplane: snapshot of existing work before first use\"), so every agent change can be undone."] { assert!(quiet_act("info", "git", x), "{x}") }
         for (tone, x) in [("warn", "Design files not committed to main: the project is not in a git repository"), ("info", "Committed 1 design file to main as abc1234; not pushed: fatal: no remote"),
             ("info", "This request is a review: the design files are read-only for it"), ("info", "Restored the project to before turn 3 (snapshot 1234abc) as 9999999."), ("warn", "No snapshot before this turn: disk full")] { assert!(!quiet_act(tone, "git", x), "{x}") }

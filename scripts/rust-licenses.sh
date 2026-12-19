@@ -15,8 +15,7 @@ command -v cargo-about >/dev/null || { echo "rust-licenses: cargo-about not inst
 # paths relative to the root: cargo-about is a native program, and on Windows it cannot read Git Bash's /d/... paths
 cd "$root"; mkdir -p "$out"
 cfg=deploy/licenses/rust/about.toml; hbs=deploy/licenses/rust/about.hbs
-# file  workspace  features (as release.yml builds them: the client has CEF on every platform)
-cef=cef
+# file  workspace  features (as release.yml builds them)
 while read -r file ws feat what; do
   [ "$feat" != - ] || feat=
   echo "rust-licenses: $file ($what, $triple)"
@@ -29,7 +28,6 @@ PY
   grep -q "^Used by:" "$out/$file" || { echo "rust-licenses: $out/$file lists no crates" >&2; exit 1; }
 done <<EOT
 hub.txt host - backplane-hub and bp-sh
-client.txt gpui $cef backplane-gpui
 guard.txt guard - backplane
 voice.txt voice - backplane-voice
 EOT

@@ -10,6 +10,7 @@ pub mod term;
 pub mod webpolicy;
 pub mod layout;
 pub mod machines;
+mod settings;
 /// What a phone hears of a push on its socket (ext.rs `notify_of`).
 pub fn ext_notify(e: &Value) -> Value { ext::notify_of(e) }
 use crate::hub::{Conn, Hub, Out};
@@ -24,7 +25,7 @@ use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 
 pub const PROTO: &str = "data/1";
 /// What this hub does beyond the base of data/1; a hub from before an addition does not list it (the app can warn instead of sending what would be dropped).
-pub const FEATURES: &[&str] = &["images", "actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "browserTabs", "diff", "review", "fold", "picker", "voice", "order", "layers", "onboard", "push", "settled", "commands", "work", "star", "accounts", "machines", "history", "terms", "links", "devices", "queue", "buy", "status", "subview", "find", "notifysettings", "ring", "hubOffer", "swarm", "sections", "telemetryNotice", "mcpsettings", "skillsettings", "fabprofile", "plan", "mgmt", "replyImages", "cats", "projectcard", "termChat", "copy", "reviewmode", "rail", "gerbers", "follow", "browserstart", "restarting", "fileLinks", "layout", "clone", "reply", "deflate", "open", "shell", "home", "fork", "blobs", "keptChunks", "threadContext", "noProvider", "projecthome", "ringnotes", "chats", "solidcraftWeb", "delete", "rail.project", "skillrefs", "look", "presence", "fleet", "tasks", "approvalcards", "memconflicts", "secondmachine", "seqDelta", "machineTerminal"];
+pub const FEATURES: &[&str] = &["images", "actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "browserTabs", "diff", "review", "fold", "picker", "voice", "order", "layers", "onboard", "push", "settled", "commands", "work", "star", "accounts", "machines", "history", "terms", "links", "devices", "queue", "buy", "status", "subview", "find", "notifysettings", "ring", "hubOffer", "swarm", "sections", "telemetryNotice", "mcpsettings", "skillsettings", "fabprofile", "plan", "mgmt", "replyImages", "cats", "projectcard", "termChat", "copy", "reviewmode", "rail", "gerbers", "follow", "browserstart", "restarting", "fileLinks", "layout", "clone", "reply", "deflate", "open", "shell", "home", "fork", "blobs", "keptChunks", "threadContext", "noProvider", "projecthome", "ringnotes", "chats", "solidcraftWeb", "delete", "rail.project", "skillrefs", "look", "presence", "fleet", "tasks", "approvalcards", "memconflicts", "secondmachine", "seqDelta", "machineTerminal", "settingsPages"];
 /// The second-machine prompt as a client draws it (the object the desktop view carries as `shown.secondMachinePrompt`), null when there is
 /// none: no bot, or no machine waiting for the person's yes or not-now.
 async fn second_machine_prompt(hub: &Arc<Hub>) -> Value {
@@ -328,7 +329,7 @@ pub(super) fn thread_json_batched_from_snap(hub: &Hub, id: &str, snap: &ThreadSn
     if let Some(pm) = st.map(|s| &s.plan_mode) {
         if !pm.is_null() && pm["phase"] != "off" { row["planMode"] = pm.clone(); }
     }
-    with_fork_of(&mut row, id); with_ctx(&mut row, &setting_of(&format!("usage.{id}")));
+    with_worktree(&mut row, t); with_snooze(&mut row, id); with_fork_of(&mut row, id); with_ctx(&mut row, &setting_of(&format!("usage.{id}")));
     row
 }
 
@@ -363,12 +364,22 @@ pub(super) fn thread_json_from_snap(hub: &Hub, id: &str, snap: &ThreadSnap, asks
         // infinite context (bots/recall/progress.rs): how far its memory is written, the composer's bar; null for a thread without it
         "memory":crate::bots::recall::progress::shown(&hub.cfg.home, id).unwrap_or(Value::Null)});
     if !plan_mode.is_null() && plan_mode["phase"] != "off" { row["planMode"] = plan_mode; }
-    with_fork_of(&mut row, id); with_ctx(&mut row, &setting_of(&format!("usage.{id}")));
+    with_worktree(&mut row, t); with_snooze(&mut row, id); with_fork_of(&mut row, id); with_ctx(&mut row, &setting_of(&format!("usage.{id}")));
     row
 }
 #[cfg(test)]
 fn thread_json(hub: &Hub, m: &crate::model::Model, id: &str, asks: &HashMap<String, u64>) -> Option<Value> {
     ThreadSnap::capture(hub.store.path(), m, id).map(|s| thread_json_from_snap(hub, id, &s, asks))
+}
+/// A thread with a code worktree names its folder and branch (`worktree`, `branch`). Left out for a thread that works in the project's folder.
+fn with_worktree(row: &mut Value, t: &crate::model::ThreadMeta) {
+    if !t.worktree.is_empty() { row["worktree"] = json!(t.worktree) }
+    if !t.branch.is_empty() { row["branch"] = json!(t.branch) }
+}
+/// A snoozed thread's row says when it wakes (`snoozedUntil`, unix ms); left out for one that is awake.
+fn with_snooze(row: &mut Value, id: &str) {
+    let until = ms(crate::statehost::policies().and_then(|p| p.with_state(|st| st.snooze_until.get(id).copied())).flatten().unwrap_or(0));
+    if until > now_ms() { row["snoozedUntil"] = json!(until) }
 }
 /// A fork's row names the thread it forked from (`forkOf`, the hub's `fork.<id>` record, present/keys.rs `forked`): a phone offers
 /// "Back to the original" (`thread.act back`) on it, as the desktop's header does. Left out for any other thread.
@@ -673,7 +684,7 @@ fn row_entry_hid_with(r: &crate::model::Row, bot: bool, backend: &HashSet<String
     let at = ms(r.at);
     if r.kind == "msg" {
         if let Some(inc) = crate::present::thread::incoming_info(&r.id, &r.role, &r.text) {
-            let mut en = json!({"id":r.id,"kind":"note","label":inc.mobile_label(),"tone":inc.tone,"text":crate::settings::order::pay_shown(&inc.body),"at":at});
+            let mut en = json!({"id":r.id,"kind":"note","incoming":true,"label":inc.mobile_label(),"tone":inc.tone,"text":crate::settings::order::pay_shown(&inc.body),"at":at});
             if crate::present::thread::hidden(bot, &r.id, &r.role, &r.text) || (bot && backend.contains(&r.id)) { en["agentOnly"] = json!(true) }
             return Some(en);
         }
@@ -703,6 +714,21 @@ fn row_entry_hid_with(r: &crate::model::Row, bot: bool, backend: &HashSet<String
     }
     act_entry(&r.thread, &r.id, &r.role, &r.akind, &r.text, at)
 }
+/// The person's bindings for the drawing viewers (mouse.rs), as they are stored.
+async fn mouse_settings(hub: &Hub) -> Value {
+    let mut m = serde_json::Map::new();
+    for (name, key) in [("2d", "mouse.2d"), ("3d", "mouse.3d"), ("invert", crate::mouse::INVERT_KEY), ("natural", crate::mouse::NATURAL_SCROLL_KEY), ("nav", crate::mouse::NAV_KEY)] { m.insert(name.into(), json!(hub.setting(key).await.unwrap_or_default())); }
+    Value::Object(m)
+}
+/// What a push card's read mark (present/mailpush.rs) says to a screen showing `thread`: one card by its id, or all of the thread's up to a time (ms).
+/// A card's own mark names no thread, so a screen that does not have it drops it.
+fn news_read(thread: &str, key: &str, value: &str) -> Option<Value> {
+    if let Some(of) = key.strip_prefix("mail.push.ack_all.") {
+        return (of == thread).then(|| json!({"thread":thread,"until":ms(value.parse().unwrap_or(0)),"acked":true}));
+    }
+    let id = key.strip_prefix("mail.push.ack.")?;
+    Some(json!({"thread":thread,"id":id,"acked":!value.is_empty() && value != "0"}))
+}
 /// An activity as the phones see it, in the desktop's words (present/thread.rs): a tool call by its shown name, a design step by what changed, anything else a note
 /// with its name and tone. A phone folds a run of `tool` and `step` entries (docs/PHONE-DATA.md); the design as it was before an edit is no entry at all.
 fn act_entry(thread: &str, id: &str, role: &str, akind: &str, text: &str, at: u64) -> Option<Value> {
@@ -717,6 +743,8 @@ fn act_entry(thread: &str, id: &str, role: &str, akind: &str, text: &str, at: u6
         // a chat terminal: a card the phone draws and streams (data/term.rs)
         r if r == crate::term::emb::TONE && akind == crate::term::emb::KIND => term::entry(thread, id, text, at),
         "step" if pt::step_base(&e) => return None,
+        // a comment on a design is read with `review.list`; its act holds only JSON
+        r if r == crate::files::kicad::review::TONE => return None,
         "step" => json!({"id":id,"kind":"step","text":text,"label":pt::step_row(&e),"at":at}),
         _ => { let mut a = pt::plain_act(&e);
             // a turn the restart cut, carrying on: when, on the person's clock (docs/PHONE-DATA.md, Restarts)
@@ -815,13 +843,40 @@ pub(crate) fn file_chips(t: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 /// The files (not pictures: those come as `attachments`) a person's message carries as `[attachment: <path>]` lines (a phone's or the desktop's
-/// `POST /attach`, then the line in the text), as `attached: [{name, path}]`: the text a phone shows drops the lines, so it draws these as chips.
+/// `POST /attach`, then the line in the text), as `attached: [{name, path, bytes?}]`: the text a phone shows drops the lines, so it draws these as chips.
 /// `name` is the file's own name: an upload is stored as `<key>-<name>` in the hub's attachments folder, the key is dropped.
 pub(crate) fn attached_files(t: &str) -> Vec<Value> {
-    file_chips(t).map(|(name, path)| json!({"name":name,"path":path})).collect()
+    file_chips(t).map(|(name, path)| sized(json!({"name":name,"path":path}), path)).collect()
 }
-fn with_attached(en: &mut Value, raw: &str) { let a = attached_files(raw); if !a.is_empty() { en["attached"] = json!(a) } }
+/// `bytes`, while the file is there: a client says the size and knows an empty file from one it has to ask for
+fn sized(mut v: Value, path: &str) -> Value { if let Ok(m) = std::fs::metadata(path) { v["bytes"] = json!(m.len()) } v }
+fn with_attached(en: &mut Value, raw: &str) {
+    let a = attached_files(raw); if !a.is_empty() { en["attached"] = json!(a) }
+    // a picture sent by `POST /attach` has no MessageAttached of its own (one that has replaces this): its line says where it is
+    let p = attached_pictures(raw); if !p.is_empty() { en["attachments"] = json!(p) }
+    if let Some(c) = attached_context(raw).map(|(_, inner, _)| inner).filter(|c| !c.is_empty()) { en["context"] = json!(c) }
+}
+/// The pictures a message names in the hub's attachments folder, as `attachments` lists them: `attachment.get` reads each by its id.
+fn attached_pictures(t: &str) -> Vec<Value> {
+    if !t.contains("[attachment: ") { return vec![] }
+    t.lines().filter_map(|line| {
+        let path = line.trim().strip_prefix("[attachment: ")?.strip_suffix(']')?;
+        let mime = crate::agents::inputs::mime(path); if mime.is_empty() { return None }
+        let mut parts = path.rsplit(['/', '\\']);
+        let (stored, thread) = (parts.next()?, parts.next()?); if parts.next()? != "attachments" { return None }
+        Some(sized(json!({"id":format!("{thread}~{stored}"),"name":stored.split_once('-').map_or(stored, |(_, n)| n),"mime":mime}), path))
+    }).collect()
+}
+/// What the composer put under a message for the agent (terminal lines, code comments), one record a line between these tags. A client gets it as
+/// `context` and draws it as chips; the text it shows leaves it out. (what is before the block, the block's inside, what is after)
+fn attached_context(t: &str) -> Option<(&str, &str, &str)> {
+    let (before, rest) = t.split_once("\n<attached_context>\n")?;
+    let (inner, after) = rest.split_once("\n</attached_context>")?;
+    if after.starts_with(|c: char| c != '\n') { return None }
+    Some((before, inner, after))
+}
 pub(crate) fn shown_text(t: &str) -> Cow<'_, str> {
+    if let Some((before, _, after)) = attached_context(t) { return Cow::Owned(shown_text(&format!("{}{after}", before.trim_end())).into_owned()) }
     if !t.contains("[attachment: ") && !t.contains("[Attached image: ") { return Cow::Borrowed(t) }
     Cow::Owned(t.lines().filter(|l| !is_attachment_line(l.trim())).collect::<Vec<_>>().join("\n").trim_end().to_string())
 }
@@ -989,6 +1044,8 @@ async fn rpc(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: Value) -> Result<Value, V
     };
     if r["ok"] == true { Ok(r) } else { Err(err_from_rpc(&r)) }
 }
+/// Where new threads work (Settings, General): `local` edits the project in place, anything else is `auto`.
+fn thread_env(v: &str) -> &'static str { if v == "local" { "local" } else { "auto" } }
 fn safe_id(x: &str) -> bool { !x.is_empty() && x.len() <= 64 && x.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)) }
 // A clientId names a retry only in its original thread. Several hubs can share this process.
 type SentKey = (std::path::PathBuf, String, String);
@@ -1092,6 +1149,9 @@ async fn message_image(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
     Ok(out)
 }
 /// `attachment.get {id}`: an image a message carries, from the thread's folder; the id names the thread and the stored file.
+/// How long a link to one file works.
+const FILE_LINK_MS: u64 = 60 * 60_000;
+
 fn attachment_get(hub: &Hub, p: &Value) -> Result<Value, Value> {
     use base64::Engine;
     let id = s(p, "id");
@@ -1220,14 +1280,19 @@ async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: bool
             if let Some(on) = p.get("on").and_then(Value::as_bool) { rpc(hub, c, "thread.review", json!({"thread":th,"on":on})).await?; }
             let v = hub.setting(&crate::agents::review_mode::review_key(th)).await.unwrap_or_default();
             Ok(json!({"review":crate::agents::review_mode::bar(&v)})) }
+        // a user entry's Restore to before this (its `restore` names the turn and the snapshot)
+        "thread.restore" => { let th = s(p, "thread"); if th.is_empty() { return Err(err("thread")) }
+            rpc(hub, c, "thread.restore", json!({"thread":th,"turn":p["turn"].as_u64().unwrap_or(0),"commit":s(p, "commit")})).await.map(|_| json!({})) }
         "dirs.list" => dirs(p),
         // Clone from git (commands/clone): the clone runs on this hub's machine; its progress comes as `{"t":"d","k":"clone"}`
         m if m.starts_with("clone.") => crate::commands::clone::call(hub, m, p).await.map_err(err),
         "project.add" => {
             let path = s(p, "path"); if path.is_empty() { return Err(err("path")) }
-            let want = crate::plat::fs::canonicalize(path).map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string());
             // the phone opens its New thread screen next and makes the first thread from it: no empty starter thread (desktop's + keeps one)
-            rpc(hub, c, "project.add", json!({"path":path, "starter": false})).await?;
+            // `create`: the folder is made when it is not there, as setup's Create does
+            if p["create"] == true { rpc(hub, c, "project.new", json!({"path":path, "orAdd": true, "starter": false})).await?; }
+            else { rpc(hub, c, "project.add", json!({"path":path, "starter": false})).await?; }
+            let want = crate::plat::fs::canonicalize(path).map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string());
             for _ in 0..40 {
                 let found = {
                     let g = hub.model().await;
@@ -1257,7 +1322,7 @@ async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: bool
             let mut q = json!({"project":project});
             if has_text && far_proj { q["preflightSend"] = json!(true); }
             if !s(p, "env").is_empty() { if !matches!(s(p, "env"), "auto" | "worktree" | "local") { return Err(err("env: auto, worktree or local")) } q["env"] = p["env"].clone() }
-            for k in ["title", "provider", "model"] { if !s(p, k).is_empty() { q[k] = p[k].clone() } }
+            for k in ["title", "provider", "model", "newId"] { if !s(p, k).is_empty() { q[k] = p[k].clone() } }
             if project == crate::sidebar::CHATS && s(p, "title").is_empty() { q["title"] = json!("New chat"); }
             let r = rpc(hub, c, "thread.create", q).await?;
             let id = r["thread"].as_str().unwrap_or("").to_string(); if id.is_empty() { return Err(err("no thread was made")) }
@@ -1289,6 +1354,11 @@ async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: bool
         }
         "message.send" => Ok(json!({"entry":send_message(hub, c, s(p, "thread"), s(p, "text"), s(p, "clientId"), p.get("attachments").unwrap_or(&Value::Null), p.get("voice").unwrap_or(&Value::Null), p.get("replyTo").unwrap_or(&Value::Null)).await?})),
         "attachment.get" => attachment_get(hub, p),
+        // a link to one file for a view that sends no credential of its own (auth.rs `grant`); a browser has its cookie
+        "file.link" if !is_browser => {
+            let until = now_ms() + FILE_LINK_MS;
+            hub.file_link(c.client, s(p, "path"), until).map(|path| json!({"path":path,"until":until})).ok_or_else(|| err("not a file's address"))
+        }
         "message.image" => message_image(hub, p).await,
         "ask.answer" => { rpc(hub, c, "ask.answer", json!({"id":s(p, "ask"),"answer":s(p, "answer")})).await?; Ok(json!({})) }
         // the same answer every client gets (its `result`, not the reply around it); the phones draw it
@@ -1304,8 +1374,9 @@ async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: bool
         | "bot.memory.conflicts" | "bot.memory.resolve" | "prompt.second_machine.get" | "prompt.second_machine.act"
         | "focus.get" | "focus.decision.act" | "focus.radar.act" | "focus.brief.generate" | "focus.overnight.launch" | "focus.pillar.save" | "focus.setting.set" => Ok(rpc(hub, c, m, p.clone()).await?["result"].clone()),
         "update.channel" => { let ch = s(p, "channel"); if !["stable", "beta", "nightly"].contains(&ch) { return Err(err("no such channel")) } rpc(hub, c, "setting.set", json!({"key":"update.channel","value":ch})).await?; Ok(rpc(hub, c, "update.status", json!({})).await?["result"].clone()) }
-        // Improvements: the projects of every machine a request may go to (searched on the hub) and the last one chosen, as the desktop gets them
-        "improvements.projects" | "improvements.project" => Ok(rpc(hub, c, m, p.clone()).await?["result"].clone()),
+        // Improvements: the projects of every machine a request may go to (searched on the hub) and the last one chosen, as the desktop gets them;
+        // the public report as it would read with its GitHub link, and the optional diagnostics (allowlisted, for this machine's own app only)
+        "improvements.projects" | "improvements.project" | "improvements.preview" | "improvements.diagnostics" => Ok(rpc(hub, c, m, p.clone()).await?["result"].clone()),
         "turn.interrupt" => { rpc(hub, c, "turn.interrupt", json!({"thread":s(p, "thread")})).await?; Ok(json!({})) }
         _ => match ext::call(hub, c, m, p, is_browser).await { Some(r) => r, None => Err(err("unknown method")) },
     }
@@ -1335,6 +1406,9 @@ impl Subs {
         Value::Object(part)
     }
 
+    fn shows_browser(&self, th: &str) -> bool {
+        self.subs.iter().any(|(_, t)| matches!(t, Topic::Browser(id) if id == th))
+    }
     fn watches(&self, th: &str) -> bool {
         self.subs.iter().any(|(_, t)| matches!(t, Topic::Thread(id) if id == th))
     }
@@ -1390,7 +1464,7 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
     for l in lines {
         let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
         let opened = if s(&e, "$") == "AskClosed" { ask_opened(hub, s(&e, "id")) } else { None };
-        let th = if matches!(s(&e, "$"), "ThreadCreated" | "ThreadRenamed" | "ThreadSettled" | "ThreadUnsettled" | "ThreadWoke" | "ThreadMerged" | "ThreadArchived" | "ThreadPinned" | "ThreadForked" | "ThreadProjectSet" | "ProviderSet" | "ModesSet" | "ThreadDeleted") { s(&e, "id") } else if let Some(o) = &opened { s(o, "thread") } else { s(&e, "thread") }.to_string();
+        let th = if matches!(s(&e, "$"), "ThreadCreated" | "ThreadRenamed" | "ThreadSettled" | "ThreadUnsettled" | "ThreadSnoozed" | "ThreadWoke" | "ThreadMerged" | "ThreadArchived" | "ThreadPinned" | "ThreadForked" | "ThreadProjectSet" | "ProviderSet" | "ModesSet" | "ThreadDeleted") { s(&e, "id") } else if let Some(o) = &opened { s(o, "thread") } else { s(&e, "thread") }.to_string();
         let mut entry: Option<Value> = None;
         // a subagent's view moves with its own log line, and with its thread's background rows and turn
         if s(&e, "$") == "ActivityLogged" { if let Some(of) = th.strip_prefix("@sub:") { for (sub, k) in subs.sub_views(of, Some(s(&e, "tone"))) { if !viewed.contains(&(sub, of.to_string(), k.clone())) { viewed.push((sub, of.to_string(), k)) } } } }
@@ -1410,10 +1484,19 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
                 let t = s(&e, "key").strip_prefix("autosettle.read.").unwrap_or("");
                 if !t.is_empty() && !upsert.contains(&t.to_string()) { upsert.push(t.to_string()) }
             }
+            // a push card marked read (or unread): every open thread that shows it draws it so, on this screen or another
+            "SettingSet" if s(&e, "key").starts_with("mail.push.ack") => {
+                for (sub, topic) in &subs.subs {
+                    let Topic::Thread(open) = topic else { continue };
+                    if let Some(read) = news_read(open, s(&e, "key"), s(&e, "value")) { out.push(d(*sub, "news.read", read)) }
+                }
+            }
             "SettingSet" if s(&e, "key") == crate::settings::models::FAVORITES_KEY => {
                 let favs = crate::settings::models::parse_favorite_keys(s(&e, "value"));
                 for &sub in &lists { out.push(d(sub, "favorites", json!({"favorites": favs}))); }
             }
+            "SettingSet" if s(&e, "key").starts_with("mouse.") => { let m = mouse_settings(hub).await; for &sub in &lists { out.push(d(sub, "mouse", json!({"mouse": m}))); } }
+            "SettingSet" if s(&e, "key") == "thread.env" => for &sub in &lists { out.push(d(sub, "threadEnv", json!({"threadEnv": thread_env(s(&e, "value"))}))); },
             "ProjectCreated" | "ProjectRenamed" => projects.push((s(&e, "id").to_string(), true)),
             "ProjectRemoved" => projects.push((s(&e, "id").to_string(), false)),
             // Assistant blocks enter the timeline only when posted, including blocks before a tool.
@@ -1425,7 +1508,7 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
                 let kind = if incoming.is_some() { "note" } else { match role { "user" => "user", "assistant" => "assistant", _ => "note" } };
                 let at = ms(e["at"].as_u64().unwrap_or(0));
                 let mut en = if let Some(inc) = incoming {
-                    json!({"id":id,"kind":"note","label":inc.mobile_label(),"tone":inc.tone,"text":crate::settings::order::pay_shown(&inc.body),"at":at})
+                    json!({"id":id,"kind":"note","incoming":true,"label":inc.mobile_label(),"tone":inc.tone,"text":crate::settings::order::pay_shown(&inc.body),"at":at})
                 } else if kind == "user" { user_entry(id, &said, at) }
                 else { json!({"id":id,"kind":kind,"text":crate::settings::order::pay_shown(&said),"at":at}) };
                 if let Some(v) = voice { en["voice"] = v.json() }
@@ -1462,6 +1545,10 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
             "ActivityLogged" if subs.watches(&th) => entry = {
                 let (tone, kind, sum) = (s(&e, "tone"), s(&e, "kind"), s(&e, "summary"));
                 if crate::present::thread::snap_line(sum).is_some() { restore_push(hub, &th, s(&e, "act")).await } // the turn's snapshot: no row; its message gains Restore to before this
+                else if tone == crate::files::kicad::review::TONE { for sub in subs.threads(&th) { out.push(d(sub, "review", json!({"thread":th}))) } None } // a design comment: the list is read again
+                else if crate::present::thread::quiet_act(tone, kind, sum) { // bookkeeping: no row, as when the thread is opened; a saved design is read again (`viewer.designs`)
+                    if sum.contains(" design file") { for sub in subs.threads(&th) { out.push(d(sub, "designs", json!({"thread":th}))) } } None
+                }
                 else if tone == "warn" && !noise_shows(hub, &th, s(&e, "act")).await { None } // the same warning again
                 else { act_entry(&th, s(&e, "act"), tone, kind, sum, ms(e["at"].as_u64().unwrap_or(0))) }
             },
@@ -1483,7 +1570,12 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
             "TurnChanged" => { for sub in subs.threads(&th) { out.push(d(sub, "turn", json!({"thread":th,"state":turn_word(s(&e, "state"))}))) }
                 if let Some(r) = swarm_of(&th) { if !swarms.contains(&r) { swarms.push(r) } } },
             // a swarm's board or members moved (docs/SWARM.md): the phone reads `swarm.get {since}` again
-            "RoomSet" | "RoomPosted" => { let r = if s(&e, "$") == "RoomSet" { s(&e, "id") } else { s(&e, "room") }.to_string(); if is_swarm(&r) && !swarms.contains(&r) { swarms.push(r) } },
+            // a bots' room: its row moves with the bots' list (`bots`), and a post says which room to read again (`room`)
+            "RoomSet" | "RoomPosted" => { let set = s(&e, "$") == "RoomSet"; let r = if set { s(&e, "id") } else { s(&e, "room") }.to_string();
+                if is_swarm(&r) { if !swarms.contains(&r) { swarms.push(r) } }
+                else if set { bots_moved = true }
+                else { for &sub in &lists { out.push(d(sub, "room", json!({"room":r}))) } } },
+            "RoomDeleted" => bots_moved = true,
             _ => {}
         }
         if !th.is_empty() && !matches!(s(&e, "$"), "ThreadDeleted") && !th.starts_with("remind") { if !upsert.contains(&th) { upsert.push(th.clone()) } }
@@ -1610,6 +1702,11 @@ fn live_pushes(f: &Value, subs: &Subs) -> Vec<Value> {
     match s(f, "t") {
         // what a thread's queue strip shows changed with no line in the log (a message on its way to another machine: net/farsend.rs): ask thread.queue again
         "queue" => for sub in subs.threads(th) { out.push(d(sub, "queue", json!({"thread":th}))) },
+        // an agent shows a file or a page (viewer_show, files_show, a browser it opened): the window on the thread opens `view`, and answers a `token` with viewer.state
+        "view" => for sub in subs.threads(th) {
+            let (kind, path) = (s(f, "kind"), s(f, "path"));
+            out.push(d(sub, "show", json!({"thread":th,"view":crate::present::viewer::show_kind(kind, path),"kind":kind,"path":path,"token":s(f, "token")})))
+        },
         // a clone's progress (commands/clone): every app, each client follows the jobs it started; the repository list or GitHub's sign-in moved
         "clone" => out.push(json!({"t":"d","k":"clone","clone":f["job"]})),
         "clone.repos" => out.push(json!({"t":"d","k":"clone.repos"})),
@@ -1626,13 +1723,13 @@ fn live_pushes(f: &Value, subs: &Subs) -> Vec<Value> {
 }
 
 /// The hub info a phone gets as `{"t":"info"}` frames: the hub offer, the management panels' state and data (`mgmt.*`, docs/MANAGEMENT.md)
-/// and the design checks (`kicad.checks.*`).
+/// the design checks (`kicad.checks.*`) and the co-editing notices (`kicad.coedit.*`).
 /// An info frame as a phone gets it: only its keys `phone_info` keeps; None when none is left.
 pub fn phone_info_frame(v: &Value) -> Option<Value> {
     let keep: serde_json::Map<String, Value> = v["info"].as_object()?.iter().filter(|(k, _)| phone_info(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     (!keep.is_empty()).then(|| json!({"t":"info","info":keep}))
 }
-pub fn phone_info(key: &str) -> bool { key == "hub.offer" || key == "hub.back" || key == crate::settings::provider_notice::INFO_KEY || key == crate::enterprise::policy::INFO_KEY || key == "enterprise.status" || key.starts_with("mgmt.") || key.starts_with("kicad.checks.") || key.starts_with("review.") }
+pub fn phone_info(key: &str) -> bool { key == "hub.offer" || key == "hub.back" || key == crate::settings::provider_notice::INFO_KEY || key == crate::enterprise::policy::INFO_KEY || key == "enterprise.status" || key.starts_with("mgmt.") || key.starts_with("kicad.checks.") || key.starts_with("kicad.coedit.") || key.starts_with("review.") }
 
 async fn handle(hub: &Arc<Hub>, c: &mut Conn, subs: &mut Subs, v: &Value) -> Value {
     handle_for(hub, c, subs, v, false).await
@@ -1789,9 +1886,14 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
     };
     let no_provider = crate::settings::provider_notice::for_hub(&hub).await.map_or(Value::Null, |n| n.json());
     let mut no_provider_sent = no_provider.clone();
+    let mouse = mouse_settings(&hub).await;
     let favorite_models = crate::settings::models::parse_favorite_keys(&hub.setting(crate::settings::models::FAVORITES_KEY).await.unwrap_or_default());
+    let env = hub.setting("thread.env").await.unwrap_or_default();
     let notify_sound = crate::push::sound_on(hub.setting(crate::push::SOUND).await.as_deref());
-    let mut hello = json!({"t":"hello","proto":PROTO,"hub":host,"name":name,"version":hub.cfg.version,"epoch":hub.epoch,"seq":seen,"now":now_ms(),"features":FEATURES,"theme":theme,"locale":locale,"favoriteModels":favorite_models,"hubOffer":hub_offer,"hubBack":hub.info_now()["hub.back"].as_str().unwrap_or(""),"commands":crate::session::composer::words(),"notice":notice,"migrating":migrating,"noProvider":no_provider,"notifySound":notify_sound,"enterprisePolicy":crate::enterprise::policy::state_for(&hub.cfg.home).summary_json()}); if let Some(c) = z { hello["z"] = json!(c) }
+    let mut hello = json!({"t":"hello","proto":PROTO,"hub":host,"name":name,"version":hub.cfg.version,"epoch":hub.epoch,"seq":seen,"now":now_ms(),"features":FEATURES,"theme":theme,"locale":locale,"favoriteModels":favorite_models,"threadEnv":thread_env(&env),"mouse":mouse,"hubOffer":hub_offer,"hubBack":hub.info_now()["hub.back"].as_str().unwrap_or(""),"commands":crate::session::composer::words(),"notice":notice,"migrating":migrating,"noProvider":no_provider,"notifySound":notify_sound,"enterprisePolicy":crate::enterprise::policy::state_for(&hub.cfg.home).summary_json()}); if let Some(c) = z { hello["z"] = json!(c) }
+    crate::wire::identify(&hub, &mut hello).await;
+    // a paired browser is refused some methods (data/webpolicy.rs); an app leaves their controls out
+    if browser.is_some() { hello["pairedBrowser"] = json!(true); }
     if browser.as_ref().is_some_and(|(id, reg)| reg.browser_machine_setup(id)) {
         hello["features"].as_array_mut().unwrap().push(json!("machineSetupOwner"));
     }
@@ -1959,6 +2061,10 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     Out::Value(v) if v["t"] == "term" => if let Some(f) = term::push_of(&subs.terms, &v) {
                         if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, pack(&f, json_mode)).await? { return Ok(()) }
                     },
+                    // an agent shows something: the window that has its thread open
+                    Out::Value(v) if v["t"] == "view" => for f in live_pushes(&v, &subs) {
+                        if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, pack(&f, json_mode)).await? { return Ok(()) }
+                    },
                     // hub info (set_info): what a phone draws of it (phone_info), as `{"t":"info","info":{...}}`
                     Out::Value(v) if v["t"] == "info" => {
                         if v["info"].get("home.move").is_some() && !subs.lists().is_empty() {
@@ -1983,7 +2089,8 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
                             if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, pack(&f, json_mode)).await? { return Ok(()) }
                         }
                     },
-                    Out::Value(v) => if ext::wants_value(&v) {
+                    // a page's download goes to the windows that show the page; a paired browser cannot fetch it (data/webpolicy.rs)
+                    Out::Value(v) => if ext::wants_value(&v) || (v["t"] == "browser.download" && browser.is_none() && subs.shows_browser(s(&v, "bot"))) {
                         // a plot's "none" is binary like the plots (one decoder in the app); a browser frame's announcement is JSON
                         let frame = if v["t"] == "plot" { let mut b = Vec::new(); cbor_plain(&v, &mut b); Message::Binary(b.into()) } else { pack(&v, json_mode) };
                         if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, frame).await? { return Ok(()) }

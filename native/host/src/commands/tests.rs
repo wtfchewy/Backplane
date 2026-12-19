@@ -117,6 +117,17 @@ fn ok() -> Value { json!({"t":"reply","id":7,"ok":true}) }
     let (e, r) = ask(&h, "thread.detach", json!({"thread":"t2"})).await; assert_eq!(r, ok()); assert_eq!(e, vec![json!({"$":"ThreadParentSet","id":"t2","parent":"","at":0})]);
     let (_, r) = ask(&h, "thread.reparent", json!({"thread":"t2","parent":"ghost"})).await; assert_eq!(r["ok"], false);
 }
+// A client that draws a new thread at once names it: the same request again is the same thread
+#[tokio::test] async fn a_client_names_the_thread_it_makes() {
+    let h = hub("newid").await; let want = "0f5e7c1a-2b3c-4d5e-8f90-a1b2c3d4e5f6";
+    let (e, r) = ask(&h, "thread.create", json!({"project":"p1","newId":want})).await; assert_eq!(r["thread"], want, "{r}"); assert_eq!(e[0]["id"], want);
+    let (e, r) = ask(&h, "thread.create", json!({"project":"p1","newId":want})).await; assert!(e.is_empty(), "a retry makes no second thread"); assert_eq!(r["thread"], want);
+    for bad in ["t1", "../x", "0F5E7C1A-2B3C-4D5E-8F90-A1B2C3D4E5F6"] { let (e, r) = ask(&h, "thread.create", json!({"project":"p1","newId":bad})).await; assert!(e.is_empty()); assert_eq!(r["ok"], false, "{bad}"); }
+    let (e, r) = ask(&h, "thread.fork", json!({"thread":"t1","newId":want})).await; assert!(e.is_empty()); assert_eq!(r["error"], "That thread id is taken.");
+    let fork = "1f5e7c1a-2b3c-4d5e-8f90-a1b2c3d4e5f6";
+    let (_, r) = ask(&h, "thread.fork", json!({"thread":"t1","newId":fork})).await; assert_eq!(r["thread"], fork, "{r}");
+    let (e, r) = ask(&h, "thread.fork", json!({"thread":"t1","newId":fork})).await; assert!(e.is_empty()); assert_eq!(r["thread"], fork);
+}
 // Hub.thread_create.*
 #[tokio::test] async fn thread_create_makes_a_thread_with_the_settings_defaults() {
     let h = hub("create").await;

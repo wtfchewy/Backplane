@@ -669,7 +669,7 @@ fn finish(f: &Facts, marks: &[(String, String, Mark)], oc: &super::onboard_cloud
     let body = if oc.signed_in && !oc.summary.is_empty() {
         oc.summary.clone()
     } else if !skipped.is_empty() {
-        "Finish skipped steps anytime in Settings → Setup.".to_string()
+        "Finish skipped steps anytime in Settings → About.".to_string()
     } else {
         let connected: Vec<&str> = AGENTS.iter().filter(|a| f.signed(a.id) || (a.id != "claude" && a.id != "codex" && f.found(a.id))).map(|a| a.name).collect();
         if !connected.is_empty() {
@@ -1327,7 +1327,7 @@ mod tests {
     #[test] fn done_says_the_help_key_and_opens_the_uberbot() {
         let (s0, i) = (cst(blank(), &[("onboard.skipped", "tools")]), info("linux"));
         let p = at(&s0, "done", &i, &desk());
-        assert!(p["body"].as_str().unwrap().contains("Settings → Setup"), "{}", p["body"]); assert_eq!(p["choices"][0]["action"], "ob-uber-open");
+        assert!(p["body"].as_str().unwrap().contains("Settings → About"), "{}", p["body"]); assert_eq!(p["choices"][0]["action"], "ob-uber-open");
         let k = row_of(&p, "Design tools"); assert_eq!(k["note"], "Skipped."); assert_eq!(k["buttons"][0]["value"], "tools");
         assert!(!p["rows"].to_string().contains("Welcome to Backplane"), "Welcome is read, never an open step");
         assert_eq!(p["quiet_next"], false, "Done is the accent on Done");

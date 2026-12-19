@@ -86,6 +86,10 @@ pub trait Pairing: Send + Sync {
     /// false once the connection's device was revoked
     fn active(&self, client: u64) -> bool;
     fn forget(&self, client: u64);
+    /// the paired device this connection is; None for the hub token
+    fn device_of(&self, _client: u64) -> Option<String> { None }
+    /// what a live device's file links are signed with (`Auth::grant`); None once it is revoked
+    fn grant_key(&self, _device: &str) -> Option<String> { None }
 }
 
 /// What an /auth route did: the answer, the connections to close (a revoke), a link to remove.

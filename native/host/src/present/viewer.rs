@@ -1288,7 +1288,9 @@ pub fn layer_reply(kind: &str, present: u32, off: u32, focus: &str, action: &str
 pub fn ref_rows(refs: &str) -> Vec<(String, String, String)> {
     // a turn's snapshot (files/snapshot.rs, refs.sh `snap`): "Before turn N", the newest few first so they are not cut off
     let snap = |l: &str| { let f: Vec<&str> = l.split('\t').collect(); (f.len() >= 3 && f[0] == "snap" && !f[2].is_empty()).then(|| ("snap".to_string(), format!("Before turn {}", f[1].rsplit('/').next().unwrap_or("")), f[2].to_string())) };
-    let snaps: Vec<_> = refs.lines().filter_map(snap).take(10).collect();
+    let mut snaps: Vec<_> = refs.lines().filter_map(snap).collect();
+    // the first turn's stays however many there were: what the whole thread changed is seen against it
+    if snaps.len() > 10 { snaps.drain(9..snaps.len() - 1); }
     let rest = refs.lines().filter_map(|l| { let f: Vec<&str> = l.split('\t').collect(); if f.len() < 3 || f[2].is_empty() || !matches!(f[0], "head" | "base" | "branch" | "tag" | "commit") { return None } Some((f[0].to_string(), f[1].to_string(), f[2].to_string())) });
     snaps.into_iter().chain(rest).take(60).collect()
 }
@@ -2162,6 +2164,11 @@ fn take_token(token: &str, thread: &str, kind: &str, path: &str, session: u64, n
 fn record_outcome(token: &str, session: u64, out: ShowOutcome) {
     let mut m = shows_map().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = token_id(token).and_then(|n| m.recs.get_mut(&n)) { r.outcomes.insert(session, out); }
+}
+/// A data/1 window's answer to a show: it drew what was asked, or `refused` says why not. A token that is not its thread's newest is nothing.
+pub fn show_answered(thread: &str, kind: &str, path: &str, token: &str, client: u64, refused: &str) {
+    if !take_token(token, thread, kind, path, client, std::time::Instant::now()) { return }
+    record_outcome(token, client, if refused.is_empty() { ShowOutcome::Applied } else { ShowOutcome::Refused(refused.into()) });
 }
 /// (tests) a desktop's refusal of a token, as `view_show_token` records it.
 #[cfg(test)]
@@ -4807,6 +4814,8 @@ mod tests {
         assert_eq!(compare_path("/p/.git", "/p", "abc", "/p/b.kicad_pcb", 0).unwrap(), "diff\ngit\t/p/.git\tabc\t2\t/p/b.kicad_pcb\n/p/b.kicad_pcb");
         assert_eq!(compare_path("/p/.git", "/p", "abc", "/p/b.kicad_pcb", 4096).unwrap(), "diff\ngit\t/p/.git\tabc\t2\t/p/b.kicad_pcb\n/p/b.kicad_pcb\n4096");
         assert!(compare_path("/p/.git", "/p", "abc", "/x/b.kicad_pcb", 0).is_none(), "a file outside the top folder");
+        let many = ref_rows(&(1..=30).rev().map(|n| format!("snap\trefs/x/{n}\tc{n}\n")).collect::<String>());
+        assert_eq!((many.len(), many[0].1.as_str(), many[8].1.as_str(), many[9].1.as_str()), (10, "Before turn 30", "Before turn 22", "Before turn 1"));
         assert_eq!(ref_rows("head\tHEAD\tabc\nnope\tX\tdef\nbranch\tmain\t\ncommit\tfirst\tdef"), [("head".to_string(), "HEAD".to_string(), "abc".to_string()), ("commit".to_string(), "first".to_string(), "def".to_string())]);
     }
     #[test] fn a_comparison_keeps_to_the_active_layer_on_a_board_only() {
