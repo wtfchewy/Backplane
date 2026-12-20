@@ -1,6 +1,6 @@
 // Avoid RN/navigation imports so node checks do not load their untranspiled Flow.
 
-export type NativeTopScrollEdgeEffect = "automatic" | "hard";
+export type NativeTopScrollEdgeEffect = "automatic" | "hard" | "hidden";
 export type NativeHeaderScrollEdgeEffects = {
   readonly top: NativeTopScrollEdgeEffect;
   readonly bottom: "hidden";
@@ -8,12 +8,13 @@ export type NativeHeaderScrollEdgeEffects = {
   readonly right: "hidden";
 };
 
+/** No backing behind the header: content scrolls under the bar's glass items bare. */
 export function nativeHeaderScrollEdgeEffects(
-  os: string,
-  version: number | string,
+  _os: string,
+  _version: number | string,
 ): NativeHeaderScrollEdgeEffects {
   return {
-    top: os === "ios" && Number.parseInt(String(version), 10) >= 26 ? "hard" : "automatic",
+    top: "hidden",
     bottom: "hidden",
     left: "hidden",
     right: "hidden",
